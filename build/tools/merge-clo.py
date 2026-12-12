@@ -19,38 +19,31 @@ Merge script for AOSPA
 """
 
 import argparse
+import copy
+import datetime
 import os
-import shutil
+import re
 import subprocess
+import sys
+import tempfile
+import urllib.request
+from html.parser import HTMLParser
 import xml.etree.ElementTree as Et
 
-import git
-from git.exc import GitCommandError
 
 BASE_URL = "https://git.codelinaro.org/clo/la/"
 WORKING_DIR = "{0}/../../../..".format(os.path.dirname(os.path.realpath(__file__)))
 MANIFEST_NAME = "aospa.xml"
+# Manifests whose <remove-project> replaces CLO projects with org forks
+OVERRIDE_MANIFESTS = ("aospa.xml", "forks.xml")
 REPOS_TO_MERGE = {}
-REPOS_RESULTS = {}
+REPOS_RESULTS = {"Successes": [], "Failures": []}
 
 
 # useful helpers
 def nice_error():
     """ Errors out in a non-ugly way. """
     print("Invalid repo, are you sure this repo is on the tag you're merging?")
-
-
-def get_manual_repos(args, is_system):
-    """ Get all manually (optional) specified repos from arguments """
-    ret_lst = {}
-    default_repos = list_default_repos(is_system)
-    if args.repos_to_merge:
-        for repo in args.repos_to_merge:
-            if repo not in default_repos:
-                nice_error()
-                return None, None
-            ret_lst[repo] = default_repos[repo]
-    return ret_lst, default_repos
 
 
 def list_default_repos(is_system):
@@ -99,28 +92,14 @@ def read_custom_manifest(default_repos):
 
 
 def force_sync(repo_lst):
-    """ Force syncs all the repos that need to be merged """
+    """ Syncs the repos that will be merged, by path: forks are known to repo by their
+    fork name (e.g. android_art), not by the CLO name in system.xml """
     print("Syncing repos")
-    for repo in repo_lst:
-        if os.path.isdir("{}{}".format(WORKING_DIR, repo)):
-            shutil.rmtree("{}{}".format(WORKING_DIR, repo))
-
-    cpu_count = str(os.cpu_count())
-    args = [
-        "repo",
-        "sync",
-        "-c",
-        "--force-sync",
-        "-f",
-        "--no-tags",
-        "-j",
-        cpu_count,
-        "-q",
-    ] + list(repo_lst.values())
-    subprocess.run(
-        args,
-        check=False,
-    )
+    jobs = str(min(os.cpu_count() or 4, 16))
+    args = ["repo", "sync", "-c", "--force-sync", "--no-tags", "-j", jobs, "-q"] + list(repo_lst)
+    result = subprocess.run(args, cwd=WORKING_DIR, check=False)
+    if result.returncode:
+        print("Warning: repo sync failed for some repos; merging the current checkouts")
 
 
 def merge(repo_lst, branch):
@@ -130,57 +109,793 @@ def merge(repo_lst, branch):
     for repo in repo_lst:
         print("Merging " + repo)
         os.chdir("{0}/{1}".format(WORKING_DIR, repo))
-        try:
-            git.cmd.Git().pull("{}{}".format(BASE_URL, repo_lst[repo]), branch)
-            if check_actual_merged_repo(repo, branch):
-                successes.append(repo)
-        except GitCommandError as git_error:
-            print(git_error)
+        before = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        pull = subprocess.run(["git", "pull", "--no-edit", "--no-rebase",
+                               "{}{}".format(BASE_URL, repo_lst[repo]), branch],
+                              capture_output=True, text=True)
+        if pull.returncode:
+            print("\n".join(x.strip() for x in (pull.stdout, pull.stderr) if x.strip()))
+            failures.append(repo)
+            continue
+        # Merged when the tag is now in HEAD's history and HEAD moved (merge or fast-forward)
+        after = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        contains = subprocess.run(["git", "merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"],
+                                  capture_output=True).returncode == 0
+        if contains and after != before:
+            successes.append(repo)
+        elif not contains:
+            print("Tag not in HEAD after pull")
             failures.append(repo)
 
-    REPOS_RESULTS.update({"Successes": successes, "Failures": failures})
+    REPOS_RESULTS["Successes"] += successes
+    REPOS_RESULTS["Failures"] += failures
 
 
-def merge_manifest(is_system, branch):
-    """ Updates CLO revision in .repo/manifests """
-    with open("{0}/.repo/manifests/default.xml".format(WORKING_DIR)) as manifestxml:
-        tree = Et.parse(manifestxml)
-        root = tree.getroot()
-        root.findall("default")[0].set("revision", branch)
-        remote.set("revision", branch)
-        tree.write("{0}/.repo/manifests/default.xml".format(WORKING_DIR))
-        cpu_count = str(os.cpu_count())
-        subprocess.run(
-            [
-                "repo",
-                "sync",
-                "-c",
-                "--force-sync",
-                "-f",
-                "--no-tags",
-                "-j",
-                cpu_count,
-                "-q",
-                "-d",
-            ],
-            check=False,
-        )
-        git_repo = git.Repo("{0}/.repo/manifests".format(WORKING_DIR))
-        git_repo.git.execute(["git", "checkout", "."])
+SYSTEM_MANIFEST_REPO = "la/system/manifest"
+SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 
 
-def check_actual_merged_repo(repo, branch):
-    """Gets all the repos that were actually merged and
-    not the ones that were just up-to-date"""
-    git_repo = git.Repo("{0}/{1}".format(WORKING_DIR, repo))
-    commits = list(git_repo.iter_commits("HEAD", max_count=1))
-    result = commits[0].message
-    if branch.split("/")[2] in result:
-        return True
-    return False
+def git_out(cwd, *args, check=True):
+    """ Runs git and returns stdout; raises with stderr on failure """
+    res = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    if check and res.returncode:
+        raise RuntimeError("git {}: {}".format(args[0], (res.stderr or res.stdout).strip()))
+    return res.stdout
 
 
-def print_results(branch):
+def fetch_clo_manifest(tag, url=None):
+    """ Fetches the CLO release manifest for a tag and returns its projects by path """
+    url = url or BASE_URL + SYSTEM_MANIFEST_REPO + ".git"
+    with tempfile.TemporaryDirectory(prefix="clo-manifest-") as tmp:
+        git_out(tmp, "init", "-q")
+        print("Fetching {} from {}".format(tag, url))
+        git_out(tmp, "fetch", "-q", "--depth", "1", "--no-tags", url,
+                "refs/tags/{0}:refs/tags/{0}".format(tag))
+        files = git_out(tmp, "ls-tree", "--name-only", tag).split()
+        xmls = [f for f in files if f.endswith(".xml")]
+        # CLO keeps one <tag>.xml per release; fall back to default.xml or a lone xml
+        for candidate in (tag + ".xml", "default.xml"):
+            if candidate in xmls:
+                chosen = candidate
+                break
+        else:
+            if len(xmls) != 1:
+                raise RuntimeError("Could not pick a manifest in {}: {}".format(tag, ", ".join(files)))
+            chosen = xmls[0]
+        print("Using {} from {}".format(chosen, tag))
+
+        projects = {}
+        defaults = {}
+
+        def walk(name, seen=()):
+            if name in seen:
+                raise RuntimeError("Include loop in CLO manifest: " + name)
+            root = Et.fromstring(git_out(tmp, "show", "{}:{}".format(tag, name)))
+            default = root.find("default")
+            if default is not None:
+                defaults.update(default.attrib)
+            for node in root:
+                if node.tag == "include":
+                    walk(node.get("name"), seen + (name,))
+                elif node.tag == "project":
+                    path = node.get("path", node.get("name"))
+                    projects[path] = node
+
+        walk(chosen)
+
+    result = {}
+    for path, node in projects.items():
+        revision = node.get("revision", defaults.get("revision", ""))
+        upstream = node.get("upstream") or (revision if not SHA_RE.fullmatch(revision) else None)
+        result[path] = dict(name=node.get("name"), revision=revision, upstream=upstream, node=node)
+    return result
+
+
+def tag_family(tag):
+    """ Regex matching every build of the same release line, e.g. LA.QSSI.15.0.r1-*-qssi.0 """
+    match = re.search(r"-(\d{3,})-", tag)
+    if not match:
+        return None
+    return re.compile(re.escape(tag[:match.start()]) + r"-(\d+)-" + re.escape(tag[match.end():]) + "$")
+
+
+def newest_tag(tag, url=None):
+    """ Newest tag of the same family published in the CLO manifest repo (or None) """
+    family = tag_family(tag)
+    if not family:
+        return None
+    url = url or BASE_URL + SYSTEM_MANIFEST_REPO + ".git"
+    out = git_out(WORKING_DIR, "ls-remote", "--tags", "--refs", url)
+    builds = []
+    for line in out.splitlines():
+        name = line.split("refs/tags/", 1)[-1]
+        match = family.match(name)
+        if match:
+            builds.append((int(match.group(1)), name))
+    return max(builds)[1] if builds else None
+
+
+def set_attr(tag_text, attr, value):
+    """ Sets an XML attribute inside a single opening tag, keeping the formatting """
+    pattern = r"\b{}\s*=\s*([\"']).*?\1".format(attr)
+    if re.search(pattern, tag_text):
+        return re.sub(pattern, '{}="{}"'.format(attr, value), tag_text, count=1)
+    return re.sub(r"\s*(/?)>$", lambda m: ' {}="{}"{}>'.format(attr, value, m.group(1)), tag_text, count=1)
+
+
+def project_block(node, remote):
+    """ Serializes a CLO project (with its linkfile/copyfile children) for our manifest """
+    node = copy.deepcopy(node)
+    node.set("remote", remote)
+    attrs = ["remote", "name", "path", "revision", "upstream", "groups"]
+    attrs += [a for a in node.attrib if a not in attrs]
+    head = "<project " + " ".join('{}="{}"'.format(a, node.get(a)) for a in attrs if node.get(a) is not None)
+    if not len(node):
+        return "  " + head + "/>"
+    children = ["    " + Et.tostring(child, encoding="unicode").strip() for child in node]
+    return "\n".join(["  " + head + ">"] + children + ["  </project>"])
+
+
+def manifest_checkouts(args):
+    """ Manifest checkouts to update: <source>/manifest (if it is a git repo) and .repo/manifests.
+    The first one is where the manifest gets pushed from. """
+    dirs = []
+    own = os.path.join(WORKING_DIR, args.manifest_dir)
+    if os.path.exists(os.path.join(own, ".git")):
+        dirs.append(own)
+    repo_dir = os.path.join(WORKING_DIR, ".repo", "manifests")
+    if os.path.realpath(repo_dir) not in [os.path.realpath(d) for d in dirs]:
+        dirs.append(repo_dir)
+    return dirs
+
+
+def short_dir(directory):
+    """ Path relative to the source root, for messages """
+    return os.path.relpath(directory, WORKING_DIR)
+
+
+def removed_projects(manifests):
+    """ Names and paths dropped by <remove-project> in aospa.xml / forks.xml of a checkout """
+    names, paths = set(), set()
+    for name in OVERRIDE_MANIFESTS:
+        path = os.path.join(manifests, name)
+        if not os.path.isfile(path):
+            continue
+        for node in Et.parse(path).getroot().iter("remove-project"):
+            if node.get("name"):
+                names.add(node.get("name"))
+            if node.get("path"):
+                paths.add(node.get("path"))
+    return names, paths
+
+
+# Since 2026 the bulletins live in a folder per year; older ones keep the flat path
+BULLETIN_URLS = (
+    "https://source.android.com/docs/security/bulletin/{year}/{month}-01?hl=en",
+    "https://source.android.com/docs/security/bulletin/{month}-01?hl=en",
+)
+# Android CVEs listed without an AOSP link (since 2026 AOSP gets source only in Q2/Q4)
+UNLINKED = {}
+SPL_FILE_RE = re.compile(r"flag_values/([^/]+)/RELEASE_PLATFORM_SECURITY_PATCH\.textproto")
+SPL_VALUE_RE = re.compile(r'string_value:\s*"(\d{4}-\d{2}-\d{2})"')
+# Bulletin repo name -> name used in system.xml, when they differ
+BULLETIN_ALIASES = {"platform/build": "platform/build_repo"}
+# Repos that moved in newer Android versions: bulletin name -> older name still used in system.xml
+BULLETIN_FALLBACKS = {"platform/packages/modules/Nfc": "platform/packages/apps/Nfc"}
+
+
+class BulletinParser(HTMLParser):
+    """ Collects every <table> of a bulletin page as rows of (text, links) cells """
+
+    def __init__(self):
+        super().__init__()
+        self.tables, self.row, self.cell = [], None, None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.tables.append([])
+        elif tag == "tr" and self.tables:
+            self.row = []
+            self.tables[-1].append(self.row)
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = {"text": "", "links": [], "header": tag == "th"}
+            self.row.append(self.cell)
+        elif tag == "a" and self.cell is not None:
+            href = dict(attrs).get("href")
+            if href:
+                self.cell["links"].append(href)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th"):
+            self.cell = None
+        elif tag == "tr":
+            self.row = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell["text"] += data
+
+
+def download_bulletin(month, url_template):
+    """ Returns (url, html) of a monthly bulletin, trying the yearly and the flat paths """
+    import urllib.error
+    templates = [url_template] if url_template else list(BULLETIN_URLS)
+    tried = []
+    for template in templates:
+        url = template.format(month=month, year=month[:4])
+        request = urllib.request.Request(url, headers={"User-Agent": "merge-clo"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return url, response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            tried.append(url)
+    raise RuntimeError("bulletin {} not found (404): {}".format(month, ", ".join(tried)))
+
+
+def fetch_bulletin(month, android_version, url_template):
+    """ Returns {repo: set(CVEs)} of the AOSP fixes in a monthly bulletin that
+    list android_version under 'Updated AOSP versions' """
+    url, html = download_bulletin(month, url_template)
+    parser = BulletinParser()
+    parser.feed(html)
+    affected, tables, cve_tables = {}, 0, 0
+    for table in parser.tables:
+        if not table:
+            continue
+        header = [" ".join(c["text"].split()) for c in table[0]]
+        if header and header[0] == "CVE":
+            cve_tables += 1
+        if "Updated AOSP versions" not in header:
+            continue  # kernel / vendor tables have no AOSP repo to merge
+        tables += 1
+        versions_col = header.index("Updated AOSP versions")
+        refs_col = header.index("References") if "References" in header else 1
+        for row in table[1:]:
+            if len(row) < len(header) or row[0]["header"]:
+                continue
+            versions = [v.strip() for v in row[versions_col]["text"].split(",")]
+            if android_version not in versions:
+                continue
+            cve = row[0]["text"].strip()
+            linked = False
+            for link in row[refs_col]["links"]:
+                match = re.search(r"android\.googlesource\.com/(.+?)/\+/", link)
+                if match:
+                    repo = BULLETIN_ALIASES.get(match.group(1), match.group(1))
+                    affected.setdefault(repo, set()).add(cve)
+                    linked = True
+            if not linked:
+                UNLINKED.setdefault(month, set()).add(cve)
+    if not tables:
+        if "Android Security Bulletin" not in html:
+            raise RuntimeError("{} is not a security bulletin page".format(url))
+        if cve_tables == 0 and not UNLINKED.get(month):
+            # Months like 2025-10 publish no CVE at all: nothing to merge, not an error
+            print("  no AOSP fixes listed in this bulletin")
+            return affected
+        if not any(("CVE" in " ".join(c["text"] for c in table[0])) and
+                   ("Subcomponent" in " ".join(c["text"] for c in table[0])) for table in parser.tables if table):
+            raise RuntimeError("CVE tables in {} have no 'Updated AOSP versions' column (page layout changed?)".format(url))
+        print("  only kernel/vendor CVEs in this bulletin (no AOSP repo)")
+    if UNLINKED.get(month):
+        print("  {} Android {} CVE(s) without AOSP link yet: repo unknown, covered by 'CLO update'".format(
+            len(UNLINKED[month]), android_version))
+    return affected
+
+
+def read_spl(text):
+    match = SPL_VALUE_RE.search(text)
+    return match.group(1) if match else None
+
+
+def tag_spl(tag):
+    """ Security patch level declared by platform/build/release at a CLO tag """
+    url = BASE_URL + "platform/build/release.git"
+    with tempfile.TemporaryDirectory(prefix="clo-release-") as tmp:
+        git_out(tmp, "init", "-q")
+        git_out(tmp, "fetch", "-q", "--depth", "1", "--no-tags", url,
+                "refs/tags/{0}:refs/tags/{0}".format(tag))
+        levels = {}
+        for path in git_out(tmp, "ls-tree", "-r", "--name-only", tag).split():
+            match = SPL_FILE_RE.fullmatch(path)
+            if match:
+                level = read_spl(git_out(tmp, "show", "{}:{}".format(tag, path)))
+                if level:
+                    levels[match.group(1)] = level
+    if not levels:
+        raise RuntimeError("no RELEASE_PLATFORM_SECURITY_PATCH in build/release at " + tag)
+    return levels
+
+
+def local_spl():
+    """ Security patch level of the build/release checkout in this source (or None) """
+    base = os.path.join(WORKING_DIR, "build", "release", "flag_values")
+    levels = []
+    if os.path.isdir(base):
+        for release in os.listdir(base):
+            path = os.path.join(base, release, "RELEASE_PLATFORM_SECURITY_PATCH.textproto")
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as spl_file:
+                    level = read_spl(spl_file.read())
+                if level:
+                    levels.append(level)
+    return max(levels) if levels else None
+
+
+def bulletin_months(old, new, limit=24):
+    """ YYYY-MM of every bulletin after the old SPL month up to the new one """
+    year, month = map(int, new[:7].split("-"))
+    months = []
+    while len(months) < limit:
+        current = "{:04d}-{:02d}".format(year, month)
+        if old and current <= old[:7]:
+            break
+        months.append(current)
+        if not old:
+            break
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+    return sorted(months)
+
+
+def org_forks():
+    """ {path: CLO name} of the system.xml projects replaced via aospa.xml / forks.xml """
+    manifests = os.path.join(WORKING_DIR, ".repo", "manifests")
+    names, paths = removed_projects(manifests)
+    forks = {}
+    for node in Et.parse(os.path.join(manifests, "system.xml")).getroot().iter("project"):
+        path = node.get("path", node.get("name"))
+        if node.get("name") in names or path in paths:
+            forks[path] = node.get("name")
+    return forks
+
+
+SELECTION_REPORT = {}
+
+
+def fork_origins():
+    """ {path: (manifest file, fork name, remote)} of the projects that replace CLO ones;
+    forks.xml wins over aospa.xml for the same path, like repo does """
+    manifests = os.path.join(WORKING_DIR, ".repo", "manifests")
+    origins = {}
+    for name in OVERRIDE_MANIFESTS:
+        path = os.path.join(manifests, name)
+        if not os.path.isfile(path):
+            continue
+        for node in Et.parse(path).getroot().iter("project"):
+            if node.get("path"):
+                origins[node.get("path")] = (name, node.get("name"), node.get("remote", ""))
+    return origins
+
+
+def clo_paths():
+    """ {CLO name: path} from system.xml """
+    path = os.path.join(WORKING_DIR, ".repo", "manifests", "system.xml")
+    return {n.get("name"): n.get("path", n.get("name")) for n in Et.parse(path).getroot().iter("project")}
+
+
+def print_selection_report(dry_run=False):
+    """ Final summary of the repos picked from the bulletin: CLO and org forks.
+    Printed and saved to <source>/merge-repos.txt """
+    if "tag" not in SELECTION_REPORT:
+        return  # --repos / --all-forks: no bulletin selection to report
+    lines = []
+    out = lines.append
+    report = SELECTION_REPORT
+    failures = set(REPOS_RESULTS.get("Failures", []))
+    successes = set(REPOS_RESULTS.get("Successes", []))
+    origins = fork_origins()
+    out("\n========== Selected repos ({}, SPL {}) ==========".format(report["tag"], report["spl"]))
+    out("Bulletins: {}".format(", ".join(report["months"]) or "none new"))
+    unlinked = sum(len(v) for v in UNLINKED.values())
+    if unlinked:
+        out("CVEs without AOSP link (repo unknown): {} — {}".format(
+            unlinked, ", ".join("{} ({})".format(m, len(v)) for m, v in sorted(UNLINKED.items()))))
+
+    out("\nCLO (Linaro) — fixed by the system.xml hash update ({}):".format(len(report["clo"])))
+    for path, count in report["clo"]:
+        out("  {:45} {:3} CVE  {}".format(path, count, "hash updated" if report["manifest"] else "hash will be updated" if dry_run else "hash NOT updated"))
+    if not report["clo"]:
+        out("  none")
+
+    if report.get("missing"):
+        out("\nIn the bulletin but not in system.xml (nothing to update, check by hand) ({}):".format(len(report["missing"])))
+        for repo, count in report["missing"]:
+            out("  {:45} {:3} CVE".format(repo, count))
+    out("\nOrg forks (aospa.xml / forks.xml) — merged with {} ({}):".format(report["tag"], len(report["forks"])))
+    for path, count in report["forks"]:
+        source, fork, remote = origins.get(path, ("?", "?", "?"))
+        state = "failed" if path in failures else "merged" if path in successes else "up to date" if report["merged"] else "not merged"
+        why = report["reasons"].get(path, "?")
+        out("  {:45} {:20} {:10} {} ({}, {})".format(path, why, state, fork, remote, source))
+    if not report["forks"]:
+        out("  none")
+    for path, why in sorted(report["problems"].items()):
+        out("  {:45} {:20} {:10} {}".format(path, "?", "CHECK", why))
+    out("\nNot selected: {} fork(s) {}".format(
+        report["skipped"], "outside the bulletin" if report["bulletin_only"] else "that already contain the tag"))
+    out("Reasons: 'N CVE' = in the security bulletin; 'CLO update' = CLO changed the repo in this tag; "
+        "'SPL' = security patch level")
+    text = "\n".join(lines).lstrip("\n") + "\n"
+    print("\n" + text, end="")
+    if dry_run:
+        return
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    path = os.path.join(WORKING_DIR, "merge-repos.txt")
+    try:
+        with open(path, "w", encoding="utf-8") as report_file:
+            report_file.write("# merge-clo.py — {}\n\n{}".format(stamp, text))
+        print("Report saved to {}".format(os.path.normpath(path)))
+    except OSError as error:
+        print("Could not write {}: {}".format(path, error))
+
+
+def clo_pending(forks, tag, jobs):
+    """ Forks whose checkout does not contain the CLO tag yet, i.e. CLO changed them.
+    Same result as AOSPA merging every fork: a merge commit only appears in these.
+    Returns {path: reason}: 'new', 'new (shallow checkout)' or a problem description. """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def check(item):
+        path, name = item
+        repo = os.path.join(WORKING_DIR, path)
+        if not os.path.exists(os.path.join(repo, ".git")):
+            return path, "not synced"
+        fetch = subprocess.run(["git", "-C", repo, "fetch", "-q", "--no-tags", BASE_URL + name,
+                                "refs/tags/" + tag], capture_output=True, text=True)
+        if fetch.returncode:
+            if "couldn't find remote ref" in fetch.stderr:
+                return path, None  # tag not published for this project
+            return path, "fetch failed: " + (fetch.stderr.strip().splitlines() or ["?"])[-1]
+        target = git_out(repo, "rev-parse", "FETCH_HEAD", check=False).strip()
+        if subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", target, "HEAD"],
+                          capture_output=True).returncode == 0:
+            return path, None
+        # The new tag must descend from the last CLO tag merged here, so it carries all
+        # the changes of the tags in between; otherwise CLO rewrote or switched lines.
+        previous = git_out(repo, "log", "-1", "--merges", "--format=%P%x09%s",
+                           "--grep=^Merge tag 'LA\\.QSSI", "HEAD", check=False).strip()
+        if previous:
+            parents, subject = previous.split("\t", 1)
+            parents = parents.split()
+            old_tag = re.search(r"'([^']+)'", subject)
+            old_tag = old_tag.group(1) if old_tag else "previous tag"
+            if len(parents) > 1 and subprocess.run(
+                    ["git", "-C", repo, "merge-base", "--is-ancestor", parents[1], target],
+                    capture_output=True).returncode == 1:
+                return path, "{} is NOT an ancestor of {}: CLO history diverged, merge by hand".format(old_tag, tag)
+        shallow = git_out(repo, "rev-parse", "--is-shallow-repository", check=False).strip() == "true"
+        return path, "new (shallow checkout)" if shallow else "new"
+
+    print("Checking which forks already contain {} ({} forks)...".format(tag, len(forks)))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        return {path: reason for path, reason in pool.map(check, sorted(forks.items())) if reason}
+
+
+def bulletin_selection(tag, args):
+    """ Picks the org forks touched by the security bulletin(s) this tag brings in """
+    match = re.match(r"LA\.QSSI\.(\d+)\.", tag)
+    if not match:
+        raise RuntimeError("cannot tell the Android version from " + tag)
+    android_version = match.group(1)
+    levels = tag_spl(tag)
+    new = max(levels.values())
+    old = local_spl()
+    print("\nSecurity patch level: {} at {} ({})".format(
+        new, tag, ", ".join("{} {}".format(k, v) for k, v in sorted(levels.items()))))
+    print("Security patch level in build/release now: {}".format(old or "unknown"))
+    months = bulletin_months(old, new)
+    if old and old >= new:
+        print("build/release is already at {}; no new bulletin to apply".format(old))
+        months = []
+
+    affected = {}
+    for month in months:
+        print("Reading Android Security Bulletin {} (Android {})".format(month, android_version))
+        for repo, cves in fetch_bulletin(month, android_version, args.bulletin_url).items():
+            affected.setdefault(repo, set()).update(cves)
+
+    forks = org_forks()
+    selected = {path: name for path, name in forks.items() if name in affected}
+    # Bulletin repos missing from system.xml: try the old name, else report them apart
+    names_in_system = set(clo_paths())
+    for repo in [r for r in affected if r not in names_in_system]:
+        old_name = BULLETIN_FALLBACKS.get(repo)
+        if old_name in names_in_system:
+            affected.setdefault(old_name, set()).update(affected.pop(repo))
+    missing = sorted(repo for repo in affected if repo not in names_in_system)
+    clo_fixed = sorted(repo for repo in affected if repo not in forks.values() and repo not in missing)
+    # CLO also changes forks outside the bulletin (build id, features, fixes): AOSPA merges those too
+    pending = {} if args.bulletin_only else clo_pending(forks, tag, args.jobs)
+    problems = {path: why for path, why in pending.items() if not why.startswith("new")}
+    for path, why in pending.items():
+        if why.startswith("new"):
+            selected[path] = forks[path]
+    reasons = {}
+    for path, name in selected.items():
+        parts = []
+        if name in affected:
+            parts.append("{} CVE".format(len(affected[name])))
+        if pending.get(path, "").startswith("new"):
+            parts.append("CLO update")
+        reasons[path] = " + ".join(parts) or "SPL"
+    for path in sorted(selected):
+        print("  fork    {:45} {}".format(path, reasons[path]))
+    for path, why in sorted(problems.items()):
+        print("  WARNING {:45} {}".format(path, why))
+    for repo in clo_fixed:
+        print("  CLO     {:45} {} CVE (fixed by the system.xml hash update)".format(repo, len(affected[repo])))
+    if "build/release" in forks and "build/release" not in selected and months:
+        selected["build/release"] = forks["build/release"]
+        reasons["build/release"] = "SPL"
+        print("  fork    {:45} security patch level".format("build/release"))
+    skipped = len(forks) - len(selected) - len(problems)
+    print("  {} other fork(s) {}: not merged (use --all-forks to merge them too)".format(
+        skipped, "not in the bulletin" if args.bulletin_only else "already contain the tag"))
+
+    paths = clo_paths()
+    SELECTION_REPORT.update(
+        tag=tag, spl=new, months=months, skipped=skipped, manifest=False, merged=False,
+        reasons=reasons, problems=problems, bulletin_only=args.bulletin_only,
+        clo=[(paths.get(repo, repo), len(affected[repo])) for repo in clo_fixed],
+        missing=[(repo, len(affected[repo])) for repo in missing],
+        forks=[(path, None) for path in sorted(selected)])
+    args.commit_body = "Security patch level: {}\nBulletins: {}".format(
+        new, ", ".join(months) if months else "none new")
+    return selected
+
+
+def plan_manifest(manifests, filename, clo, tag, args, verbose):
+    """ Computes the updated XML for one checkout without writing anything """
+    target = os.path.join(manifests, filename)
+    if not os.path.isfile(target):
+        raise RuntimeError("{} not found".format(os.path.join(short_dir(manifests), filename)))
+    with open(target, encoding="utf-8") as manifest_file:
+        current = manifest_file.read()
+    # A previous interrupted run can leave the file modified: start from HEAD
+    # and accept the worktree only if it is exactly what this tag produces.
+    dirty = bool(git_out(manifests, "status", "--porcelain", "--", filename).strip())
+    original = git_out(manifests, "show", "HEAD:" + filename) if dirty else current
+
+    text = original
+    updated, mismatched, local_paths, remotes, overridden = [], [], set(), {}, []
+    removed_names, removed_paths = removed_projects(manifests)
+    # Walk opening <project> tags right-to-left so earlier offsets stay valid
+    for match in reversed(list(re.finditer(r"<project\b[^>]*>", original, re.S))):
+        opening = match.group()
+        closed = opening if opening.rstrip().endswith("/>") else opening + "</project>"
+        attrs = Et.fromstring(closed).attrib
+        path = attrs.get("path", attrs.get("name"))
+        local_paths.add(path)
+        remotes[attrs.get("remote", "")] = remotes.get(attrs.get("remote", ""), 0) + 1
+        # Projects replaced by an org fork are not cloned from CLO: keep their hash as is
+        if attrs.get("name") in removed_names or path in removed_paths:
+            overridden.append(path)
+            continue
+        if path not in clo:
+            continue
+        if clo[path]["name"] != attrs.get("name"):
+            mismatched.append("{} (local {}, CLO {})".format(path, attrs.get("name"), clo[path]["name"]))
+            continue
+        new = set_attr(opening, "revision", clo[path]["revision"])
+        if clo[path]["upstream"]:
+            new = set_attr(new, "upstream", clo[path]["upstream"])
+        if new != opening:
+            text = text[:match.start()] + new + text[match.end():]
+            updated.append(path)
+
+    added = sorted(set(clo) - local_paths)
+    # Never drop a project that aospa.xml/forks.xml still removes: repo sync would fail
+    removed = sorted(local_paths - set(clo) - set(overridden))
+
+    if args.sync_projects and (added or removed):
+        remote = max(remotes, key=remotes.get) if remotes else "clo-la"
+        for path in removed:
+            block = re.compile(
+                r"^[ \t]*<project\b(?=[^>]*\bpath=\"{0}\")[^>]*?(?:/>|>.*?</project>)[ \t]*\n?".format(re.escape(path)),
+                re.M | re.S)
+            text, count = block.subn("", text, count=1)
+            if not count:
+                raise RuntimeError("Could not remove " + path)
+        if added:
+            insertion = "\n".join(project_block(clo[path]["node"], remote) for path in added) + "\n"
+            idx = text.rindex("</manifest>")
+            text = text[:idx] + insertion + text[idx:]
+
+    if not verbose:
+        return dict(dir=manifests, target=target, current=current, original=original, text=text, dirty=dirty)
+    print("\n{}/{}: {} project(s) to update to {}".format(short_dir(manifests), filename, len(updated), tag))
+    for path in sorted(updated):
+        print("  update  " + path)
+    for path in added:
+        print("  {}     {}".format("add" if args.sync_projects else "new in CLO (use --sync-projects)", path))
+    for path in removed:
+        print("  {}  {}".format("remove" if args.sync_projects else "gone from CLO (use --sync-projects)", path))
+    for item in mismatched:
+        print("  name mismatch, left untouched: " + item)
+    if overridden:
+        print("  skipped {} project(s) replaced by forks in {}".format(len(overridden), "/".join(OVERRIDE_MANIFESTS)))
+        if args.verbose:
+            for path in sorted(overridden):
+                print("  fork    " + path)
+
+    # aospa.xml removing a project that no longer exists breaks repo sync
+    if args.sync_projects and removed:
+        with open(os.path.join(manifests, MANIFEST_NAME), encoding="utf-8") as aospa:
+            aospa_root = Et.parse(aospa).getroot()
+        gone = {p for p in removed}
+        local_names = {m.group(1): m.group(2) for m in re.finditer(
+            r'<project\b(?=[^>]*\bname="([^"]+)")(?=[^>]*\bpath="([^"]+)")', original)}
+        for node in aospa_root.findall("remove-project"):
+            path = local_names.get(node.get("name")) or node.get("path")
+            if path in gone and node.get("optional") != "true":
+                print("  WARNING: {} still has <remove-project name=\"{}\">; drop it or add optional=\"true\"".format(
+                    MANIFEST_NAME, node.get("name")))
+
+
+    return dict(dir=manifests, target=target, current=current, original=original, text=text, dirty=dirty)
+
+
+def merge_manifest(branch, args):
+    """ Updates system.xml to the project revisions of a CLO QSSI tag and
+    commits it in <source>/manifest and, when needed, in .repo/manifests """
+    tag = branch.split("/")[2]
+    filename = "system.xml"
+    kind = "system"
+    repo_dir = os.path.realpath(os.path.join(WORKING_DIR, ".repo", "manifests"))
+
+    clo = fetch_clo_manifest(tag, args.manifest_url)
+    plans = [plan_manifest(d, filename, clo, tag, args, verbose=(i == 0))
+             for i, d in enumerate(manifest_checkouts(args))]
+
+    for plan in plans:
+        if plan["dirty"] and plan["current"] != plan["text"]:
+            raise RuntimeError("{}/{} has local changes that are not this update; commit or discard them first".format(
+                short_dir(plan["dir"]), filename))
+        Et.fromstring(plan["text"])
+
+    pending = [plan for plan in plans if plan["text"] != plan["original"]]
+    for plan in plans:
+        if plan not in pending:
+            print("{}/{} is already at {}".format(short_dir(plan["dir"]), filename, tag))
+    if not pending:
+        return False
+    if args.dry_run:
+        for plan in pending:
+            print("Dry run: {}/{} not written".format(short_dir(plan["dir"]), filename))
+        return False
+
+    # .repo/manifests first: repo validates the whole manifest before anything is committed
+    pending.sort(key=lambda plan: os.path.realpath(plan["dir"]) != repo_dir)
+    written = []
+    try:
+        for plan in pending:
+            if plan["current"] != plan["text"]:
+                with open(plan["target"], "w", encoding="utf-8") as manifest_file:
+                    manifest_file.write(plan["text"])
+            written.append(plan)
+            if os.path.realpath(plan["dir"]) == repo_dir:
+                check = subprocess.run(["repo", "manifest", "-o", os.devnull], cwd=WORKING_DIR,
+                                       capture_output=True, text=True)
+                if check.returncode:
+                    raise RuntimeError("repo rejected the new manifest:\n" + check.stderr.strip())
+    except (RuntimeError, OSError):
+        for plan in written:
+            with open(plan["target"], "w", encoding="utf-8") as manifest_file:
+                manifest_file.write(plan["original"])
+        print("Restored " + ", ".join("{}/{}".format(short_dir(p["dir"]), filename) for p in written))
+        raise
+
+    message = "{}: Update to {}".format(kind, tag)
+    for plan in pending:
+        git_out(plan["dir"], "add", "--", filename)
+        body = ["-m", args.commit_body] if getattr(args, "commit_body", None) else []
+        git_out(plan["dir"], "commit", "-q", "-m", message, *body, "--", filename)
+        print("Committed in {}: {}".format(short_dir(plan["dir"]), message))
+    return True
+
+
+def repo_project_target(manifests):
+    """ (remote, branch) of a checkout managed by repo (detached HEAD), from the effective manifest """
+    rel = os.path.relpath(os.path.realpath(manifests), os.path.realpath(WORKING_DIR))
+    with tempfile.TemporaryDirectory(prefix="merge-clo-") as tmp:
+        out = os.path.join(tmp, "m.xml")
+        if subprocess.run(["repo", "manifest", "-o", out], cwd=WORKING_DIR,
+                          capture_output=True).returncode:
+            return None, None
+        root = Et.parse(out).getroot()
+    default = root.find("default")
+    defaults = default.attrib if default is not None else {}
+    remotes = {r.get("name"): r for r in root.findall("remote")}
+    # The last entry wins, as with repo's remove-project + re-add (e.g. forks.xml over aospa.xml)
+    for node in reversed(root.findall("project")):
+        if node.get("path", node.get("name")) != rel:
+            continue
+        remote = node.get("remote", defaults.get("remote"))
+        meta = remotes.get(remote)
+        revision = node.get("revision") or (meta.get("revision") if meta is not None else None) \
+            or defaults.get("revision", "")
+        if SHA_RE.fullmatch(revision or ""):
+            revision = node.get("upstream") or defaults.get("upstream", "")
+        if revision.startswith("refs/heads/"):
+            revision = revision[len("refs/heads/"):]
+        if revision.startswith("refs/"):
+            revision = ""
+        alias = meta.get("alias", remote) if meta is not None else remote
+        return alias, revision or None
+    return None, None
+
+
+def manifest_target(manifests, args):
+    """ Returns (remote, branch) the manifest checkout publishes to, e.g. (origin, vauxite) """
+    where = short_dir(manifests)
+    local = git_out(manifests, "symbolic-ref", "-q", "--short", "HEAD", check=False).strip()
+    remote = branch = None
+    if local:
+        remote = git_out(manifests, "config", "--get", "branch.{}.remote".format(local), check=False).strip() or None
+        merge_ref = git_out(manifests, "config", "--get", "branch.{}.merge".format(local), check=False).strip()
+        branch = merge_ref.replace("refs/heads/", "", 1) or None
+    else:
+        # Detached HEAD: a project synced by repo; its manifest entry says where it lives
+        remote, branch = repo_project_target(manifests)
+    remotes = git_out(manifests, "remote", check=False).split()
+    if not remote and len(remotes) == 1:
+        remote = remotes[0]
+    remote = remote or ("origin" if "origin" in remotes else None)
+    branch = args.manifest_branch or branch
+    if not remote:
+        raise RuntimeError("{} has no remote to push to".format(where))
+    if not branch:
+        raise RuntimeError("{} push branch unknown; pass --manifest-branch (e.g. vauxite)".format(where))
+    return remote, branch
+
+
+def offer_manifest_push(args):
+    """ After the merge finished, asks whether to push the manifest checkout """
+    dirs = manifest_checkouts(args)
+    manifests = dirs[0]
+    where = short_dir(manifests)
+    if REPOS_RESULTS.get("Failures"):
+        print("\nManifest push skipped: fix the failed repos, then run again with --manifest-only to push.")
+        return
+    remote, target = manifest_target(manifests, args)
+    tracking = "refs/remotes/{}/{}".format(remote, target)
+    # Refresh the remote state so we neither push stale history nor miss new upstream commits
+    git_out(manifests, "fetch", "-q", "--no-tags", remote,
+            "+refs/heads/{}:{}".format(target, tracking), check=False)
+    have_remote = not subprocess.run(["git", "-C", manifests, "rev-parse", "-q", "--verify", tracking],
+                                     capture_output=True).returncode
+    pending = git_out(manifests, "log", "--oneline", tracking + "..HEAD").splitlines() if have_remote else ["(new branch)"]
+    if not pending:
+        print("\nManifest already published on {} {}".format(remote, target))
+        return
+    if have_remote and int(git_out(manifests, "rev-list", "--count", "HEAD.." + tracking).strip() or 0):
+        fix = "repo sync" if where.startswith(".repo") else "git -C {} pull --rebase".format(where)
+        print("\n{}/{} has commits that {} doesn't; run '{}' and then --manifest-only to push.".format(
+            remote, target, where, fix))
+        return
+
+    print("\nCommits in {} not yet on {} {}:".format(where, remote, target))
+    for line in pending:
+        print("  " + line)
+    if not sys.stdin.isatty():
+        print("Not interactive; run again with --manifest-only in a terminal to push.")
+        return
+    answer = input("Push {} to {} {}? [y/N] ".format(where, remote, target)).strip().lower()
+    if answer not in ("y", "yes", "s", "sim"):
+        print("Manifest not pushed.")
+        return
+    print("Pushing {} to {} {}".format(where, remote, target))
+    git_out(manifests, "push", remote, "HEAD:refs/heads/{}".format(target))
+    git_out(manifests, "update-ref", tracking, "HEAD")
+    # Let .repo/manifests see the published branch too; repo sync then drops its duplicate commit
+    for other in dirs[1:]:
+        git_out(other, "fetch", "-q", "--no-tags", check=False)
+    print("Manifest pushed.")
+
+
+def print_results(tags):
     """ Prints all all repos that will need to be manually fixed """
     if REPOS_RESULTS["Failures"]:
         print("\nThese repos failed to merge, fix manually: ")
@@ -194,23 +909,23 @@ def print_results(branch):
     if not REPOS_RESULTS["Failures"] and REPOS_RESULTS["Successes"]:
         print(
             "{0} merged successfully! Compile and test before pushing to GitHub.".format(
-                branch.split("/")[2]
+                ", ".join(tags)
             )
         )
     elif not REPOS_RESULTS["Failures"] and not REPOS_RESULTS["Successes"]:
-        print("Unable to retrieve any results")
+        print("No repo needed a merge")
 
 
 def main():
-    """Gathers and merges all repos from CLO and
-    reports all repos that need to be fixed manually"""
+    """Updates system.xml to the CLO QSSI tag, merges the AOSPA forks
+    and reports all repos that need to be fixed manually"""
 
     parser = argparse.ArgumentParser(description="Merge a CLO revision.")
     parser.add_argument(
         "branch_to_merge",
-        metavar="branch",
+        metavar="tag",
         type=str,
-        help="a tag to merge from git.codelinaro.org",
+        help="a tag to merge from git.codelinaro.org (LA.QSSI tags also update system.xml)",
     )
     parser.add_argument(
         "--repos",
@@ -223,8 +938,46 @@ def main():
         "--merge-manifest",
         dest="merge_manifest",
         action="store_true",
-        help="automatically update manifest before merging repos",
+        help="(default now) update system.xml to the CLO tag",
     )
+    parser.add_argument(
+        "--no-manifest",
+        dest="no_manifest",
+        action="store_true",
+        help="do not touch system.xml, only merge the AOSPA repos",
+    )
+    parser.add_argument(
+        "--manifest-only",
+        dest="manifest_only",
+        action="store_true",
+        help="only update system.xml, do not merge any repo",
+    )
+    parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="use the newest published build of the tag's release line",
+    )
+    parser.add_argument(
+        "--sync-projects",
+        dest="sync_projects",
+        action="store_true",
+        help="also add/remove projects so system.xml matches the CLO tag exactly",
+    )
+    parser.add_argument("--manifest-dir", dest="manifest_dir", default="manifest",
+                        help="manifest checkout in the source root to commit/push (default: manifest)")
+    parser.add_argument("--manifest-url", dest="manifest_url", help="override the CLO system manifest repo URL")
+    parser.add_argument("--manifest-branch", dest="manifest_branch", help="override the manifest push branch")
+    parser.add_argument("--all-forks", dest="all_forks", action="store_true",
+                        help="merge every fork from aospa.xml/forks.xml, skipping the bulletin and CLO-change checks")
+    parser.add_argument("--bulletin-only", dest="bulletin_only", action="store_true",
+                        help="merge only forks in the security bulletin, skip other CLO updates")
+    parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 4),
+                        help="parallel jobs when checking forks against the tag")
+    parser.add_argument("--bulletin-url", dest="bulletin_url", default=None,
+                        help="bulletin URL template with {month} as YYYY-MM and {year} as YYYY")
+    parser.add_argument("--verbose", action="store_true", help="also list the projects skipped because they are forks")
+    parser.add_argument("--no-push", dest="no_push", action="store_true",
+                        help="do not ask to push the manifest at the end")
     parser.add_argument(
         "--dry-run",
         dest="dry_run",
@@ -232,33 +985,102 @@ def main():
         help="Dry run the merge script (for testing purposes)",
     )
     args = parser.parse_args()
+    tag = args.branch_to_merge
+    is_system = "LA.QSSI" in tag
+    if args.no_manifest and (args.manifest_only or args.sync_projects):
+        parser.error("--no-manifest cannot be combined with --manifest-only/--sync-projects")
+    if not is_system and (args.manifest_only or args.sync_projects or args.latest):
+        parser.error("--manifest-only/--sync-projects/--latest need an LA.QSSI tag")
+    # Only system.xml is maintained from CLO; vendor.xml is never modified
+    args.merge_manifest = is_system and not args.no_manifest
+    if not is_system:
+        print("Vendor tag: vendor.xml is left untouched, only the AOSPA repos are merged.")
 
-    branch = "refs/tags/{}".format(args.branch_to_merge)
+    if is_system:
+        try:
+            latest = newest_tag(tag, args.manifest_url)
+        except RuntimeError as error:
+            print("Could not list CLO tags: {}".format(error))
+            latest = None
+        family = tag_family(tag)
+        if latest and latest != tag and int(family.match(latest).group(1)) > int(family.match(tag).group(1)):
+            if args.latest:
+                print("Using newest tag: {} (asked {})".format(latest, tag))
+                tag = latest
+            else:
+                print("Note: newer tag available: {} (use --latest to take it)".format(latest))
+    branch = "refs/tags/{}".format(tag)
+    if is_system:
+        last = git_out(os.path.join(WORKING_DIR, "frameworks", "base"), "log", "-1", "--merges",
+                       "--format=%s", "--grep=^Merge tag 'LA\\.QSSI", "HEAD", check=False) \
+            if os.path.isdir(os.path.join(WORKING_DIR, "frameworks", "base")) else ""
+        match = re.search(r"'(LA\.QSSI[^']+)'", last)
+        if match and tag_family(match.group(1)) and not tag_family(match.group(1)).match(tag):
+            print("WARNING: last tag merged in frameworks/base is {}; {} is a different release line. "
+                  "Its history may not include the older tags.".format(match.group(1), tag))
 
-    is_system = "LA.QSSI" in branch
-    repo_lst, default_repos = get_manual_repos(args, is_system)
-    if repo_lst is None and default_repos is None:
-        return
-    if len(repo_lst) == 0:
-        read_custom_manifest(default_repos)
-        if args.dry_run:
-            print(list(REPOS_TO_MERGE.keys()))
-            quit()
-        if REPOS_TO_MERGE:
-            if args.merge_manifest:
-                merge_manifest(is_system, branch)
-            force_sync(REPOS_TO_MERGE)
-            merge(REPOS_TO_MERGE, branch)
-            os.chdir(WORKING_DIR)
-            print_results(branch)
+    # 0) Security bulletin: which org forks this tag actually needs to touch
+    selection = None
+    if is_system and not args.manifest_only and not args.repos_to_merge:
+        if args.all_forks:
+            selection = org_forks()
         else:
-            print("No repos to sync")
-    else:
-        force_sync(repo_lst)
-        merge(repo_lst, branch)
-        os.chdir(WORKING_DIR)
-        print_results(branch)
+            try:
+                selection = bulletin_selection(tag, args)
+            except (RuntimeError, OSError, ValueError) as error:
+                print("Security bulletin check failed: {}".format(error))
+                print("Nothing was changed. Fix the access or use --all-forks to merge every fork.")
+                return
 
+    # 1) system.xml: update the hashes of every CLO project that changed
+    if args.merge_manifest:
+        try:
+            merge_manifest(branch, args)
+        except (RuntimeError, OSError, Et.ParseError) as error:
+            print("Manifest update failed: {}".format(error))
+            return
+        SELECTION_REPORT["manifest"] = not args.dry_run
+
+    # 2) AOSPA org repos (aospa.xml forks): merge the same tag
+    if not args.manifest_only:
+        default_repos = list_default_repos(is_system)
+        if args.repos_to_merge:
+            missing = [repo for repo in args.repos_to_merge if repo not in default_repos]
+            if missing:
+                nice_error()
+                print("Not in {}: {}".format("system.xml" if is_system else "vendor.xml", ", ".join(missing)))
+                return
+            repo_lst = {repo: default_repos[repo] for repo in args.repos_to_merge}
+        elif selection is not None:
+            repo_lst = selection
+        else:
+            read_custom_manifest(default_repos)
+            repo_lst = dict(REPOS_TO_MERGE)
+        if args.dry_run:
+            if SELECTION_REPORT:
+                print_selection_report(dry_run=True)
+            else:
+                print(sorted(repo_lst))
+            return
+        if repo_lst:
+            force_sync(repo_lst)
+            merge(repo_lst, branch)
+            os.chdir(WORKING_DIR)
+            print_results([tag])
+            SELECTION_REPORT["merged"] = True
+        else:
+            print("No AOSPA repos to merge")
+        # What was picked from CLO and from our forks, before asking to push
+        print_selection_report()
+
+    # 3) Only now, with the merge finished, offer to publish the manifest
+    if args.merge_manifest and not args.dry_run:
+        if not args.no_push:
+            try:
+                offer_manifest_push(args)
+            except RuntimeError as error:
+                print("Manifest push failed: {}".format(error))
+        print("\nRun 'repo sync' to move the CLO projects to the new revisions.")
 
 if __name__ == "__main__":
     # execute only if run as a script
