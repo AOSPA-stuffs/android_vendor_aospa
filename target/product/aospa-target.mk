@@ -294,3 +294,8 @@ PRODUCT_PACKAGES += \
     libwpa_client
 
 PRODUCT_VENDOR_MOVE_ENABLED := true
+
+# Prebuilts
+PRODUCT_PACKAGES += \
+    Accord \
+    GoogleGalleryGo
