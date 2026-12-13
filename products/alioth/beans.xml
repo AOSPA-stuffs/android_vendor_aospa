@@ -7,7 +7,7 @@
   <include name="../platforms/kona.xml" />
 
   <project path="device/xiaomi/alioth" name="android_device_xiaomi_alioth" remote="stuffs" />
-  <project path="hardware/xiaomi" name="android_hardware_xiaomi" remote="pnm" revision="vauxite" />
+  <project path="hardware/xiaomi" name="android_hardware_xiaomi" remote="aospa-kona" />
   <project path="kernel/msm-4.19" name="kernel_xiaomi_alioth" remote="stuffs" />
   <project path="vendor/nxp/opensource/halimpl" name="android_vendor_nxp_opensource_halimpl" remote="aospa" revision="vauxite-SN100X-legacy" />
   <project path="vendor/nxp/opensource/hidlimpl" name="android_vendor_nxp_opensource_hidlimpl" remote="aospa" revision="vauxite-SN100X-legacy" />
