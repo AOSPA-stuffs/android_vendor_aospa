@@ -31,6 +31,10 @@ endif
 PRODUCT_SYSTEM_PROPERTIES += \
     ro.config.media_vol_steps=30
 
+# ADB Root
+PRODUCT_PACKAGES += \
+    adb_root
+
 # AvatarPicker
 PRODUCT_PACKAGES += \
     AvatarPicker

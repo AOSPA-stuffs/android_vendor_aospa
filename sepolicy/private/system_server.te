@@ -25,3 +25,6 @@ allow system_server vndbinder_device:chr_file rw_file_perms;
 
 # PIH
 add_service(system_server, pih_manager_service);
+
+# ADB Root
+allow system_server adbroot_service:service_manager find;
