@@ -10,6 +10,7 @@ PRODUCT_MAKEFILES += \
     $(LOCAL_DIR)/bitra/aospa_bitra.mk \
     $(LOCAL_DIR)/bladerunner/aospa_bladerunner.mk \
     $(LOCAL_DIR)/davinci/aospa_davinci.mk \
+    $(LOCAL_DIR)/devon/aospa_devon.mk \
     $(LOCAL_DIR)/dubai/aospa_dubai.mk \
     $(LOCAL_DIR)/fuxi/aospa_fuxi.mk \
     $(LOCAL_DIR)/ishtar/aospa_ishtar.mk \
@@ -32,6 +33,7 @@ PRODUCT_MAKEFILES += \
     $(LOCAL_DIR)/phone2/aospa_phone2.mk \
     $(LOCAL_DIR)/porsche/aospa_porsche.mk \
     $(LOCAL_DIR)/psyche/aospa_psyche.mk \
+    $(LOCAL_DIR)/rhode/aospa_rhode.mk \
     $(LOCAL_DIR)/sky/aospa_sky.mk \
     $(LOCAL_DIR)/spes/aospa_spes.mk \
     $(LOCAL_DIR)/sunny/aospa_sunny.mk \
@@ -44,6 +46,7 @@ COMMON_LUNCH_CHOICES += \
     aospa_bitra-userdebug \
     aospa_bladerunner-userdebug \
     aospa_davinci-userdebug \
+    aospa_devon-userdebug \
     aospa_dubai-userdebug \
     aospa_fuxi-userdebug \
     aospa_ishtar-userdebug \
@@ -66,6 +69,7 @@ COMMON_LUNCH_CHOICES += \
     aospa_phone2-userdebug \
     aospa_porsche-userdebug \
     aospa_psyche-userdebug \
+    aospa_rhode-userdebug \
     aospa_sky-userdebug \
     aospa_spes-userdebug \
     aospa_sunny-userdebug \
