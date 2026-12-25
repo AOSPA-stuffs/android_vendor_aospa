@@ -116,7 +116,8 @@ O arquivo é sobrescrito a cada execução e não é commitado. Com `--dry-run` 
 | `--latest` | Usa a build mais nova da linha da tag |
 | `--manifest-only` | Só atualiza/commita o `system.xml` e pergunta o push; sem merges |
 | `--no-manifest` | Não mexe no `system.xml`; só merges |
-| `--no-push` | Não pergunta sobre push no final |
+| `--push-forks` | Só envia os forks do `merge-repos.txt` (ou os de `--repos`), um por vez, com um login só; não faz merge |
+| `--no-push` | Não pergunta sobre o push do manifest no final |
 | `--bulletin-only` | Só forks do boletim (ignora `CLO update`) |
 | `--all-forks` | Merge em todos os forks, sem filtro |
 | `--repos A B ...` | Merge só nesses caminhos, sem filtro |
@@ -139,6 +140,9 @@ Tag de vendor (`LA.VENDOR...`): só faz merge nos forks, sem tocar em manifest.
 | `origin/vauxite has commits that manifest doesn't` | `git -C manifest pull --rebase` (ou `repo sync` para `.repo/manifests`) e rodar `--manifest-only` |
 | `has local changes that are not this update` | Commitar ou descartar a edição manual no `system.xml` |
 | `repo rejected the new manifest` | Normalmente `remove-project` apontando para projeto removido; ajustar `aospa.xml`/`forks.xml` |
+| `merge not finished` (no `--push-forks`) | Resolver os conflitos e commitar nesse repo, depois rodar `--push-forks` de novo |
+| `login refused` | Usuário ou token errado; nada mais é enviado com esse login. Rodar de novo |
+| `has commits this checkout doesn't` | O branch no GitHub andou; rodar o `git pull --no-rebase` que a mensagem mostra e repetir |
 | `Security bulletin check failed` | Sem acesso ao boletim ou à CLO; nada foi alterado. Tentar de novo ou usar `--all-forks` |
 | `CHECK` no resumo | Fork sem checkout (`repo sync` nele) ou falha de rede |
 | `manifest has no remote to push to` / `push branch unknown` | Passar `--manifest-branch vauxite` ou fazer o push à mão (passo 5 acima) |
@@ -167,9 +171,21 @@ Ordem para terminar (por exemplo com `TAG=LA.QSSI.15.0.r1-20100-qssi.0`):
 3. **Compilar e testar.**
 4. **Push dos forks** mergeados, cada um para o remote/branch do manifest (sem force):
    ```bash
-   repo forall $(awk '/^Org forks/{f=1;next} /^Not selected/{f=0} f && / (merged|failed) /{print $1}' merge-repos.txt) \
-     -c 'echo "== $REPO_PATH -> $REPO_REMOTE $REPO_RREV"; git push $REPO_REMOTE HEAD:refs/heads/$REPO_RREV'
+   python3 vendor/aospa/build/tools/merge-clo.py --push-forks --dry-run   # só lista
+   python3 vendor/aospa/build/tools/merge-clo.py --push-forks
    ```
+   Lê os forks `merged` e `failed` do `merge-repos.txt`, pede o login uma única vez e
+   envia um repo por vez, com barra de progresso e tempo decorrido:
+   ```
+   [1/9] build/make -> stuffs vauxite
+     ████████████████████████ 100%  00:12  pushed  9348a07..30979af
+
+   [2/9] frameworks/base -> stuffs vauxite
+     █████████████░░░░░░░░░░░  58%  01:04  Writing objects  21.94 MiB | 4.90 MiB/s
+   ```
+   No GitHub, a senha é um token com permissão de escrita nos repos. O login fica só na
+   memória durante a execução: não é gravado nem aparece na linha de comando.
+   Para enviar só alguns repos: `--push-forks --repos frameworks/base art`.
 5. **Push do manifest** (mostra os commits pendentes e pergunta):
    ```bash
    python3 vendor/aospa/build/tools/merge-clo.py $TAG --manifest-only

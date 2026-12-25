@@ -21,11 +21,16 @@ Merge script for AOSPA
 import argparse
 import copy
 import datetime
+import getpass
 import os
 import re
+import select
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 import xml.etree.ElementTree as Et
@@ -796,22 +801,20 @@ def merge_manifest(branch, args):
     return True
 
 
-def repo_project_target(manifests):
-    """ (remote, branch) of a checkout managed by repo (detached HEAD), from the effective manifest """
-    rel = os.path.relpath(os.path.realpath(manifests), os.path.realpath(WORKING_DIR))
+def repo_project_targets():
+    """ {path: (git remote, branch)} of every project in the effective manifest """
     with tempfile.TemporaryDirectory(prefix="merge-clo-") as tmp:
         out = os.path.join(tmp, "m.xml")
         if subprocess.run(["repo", "manifest", "-o", out], cwd=WORKING_DIR,
                           capture_output=True).returncode:
-            return None, None
+            return {}
         root = Et.parse(out).getroot()
     default = root.find("default")
     defaults = default.attrib if default is not None else {}
     remotes = {r.get("name"): r for r in root.findall("remote")}
+    targets = {}
     # The last entry wins, as with repo's remove-project + re-add (e.g. forks.xml over aospa.xml)
-    for node in reversed(root.findall("project")):
-        if node.get("path", node.get("name")) != rel:
-            continue
+    for node in root.findall("project"):
         remote = node.get("remote", defaults.get("remote"))
         meta = remotes.get(remote)
         revision = node.get("revision") or (meta.get("revision") if meta is not None else None) \
@@ -823,8 +826,14 @@ def repo_project_target(manifests):
         if revision.startswith("refs/"):
             revision = ""
         alias = meta.get("alias", remote) if meta is not None else remote
-        return alias, revision or None
-    return None, None
+        targets[node.get("path", node.get("name"))] = (alias, revision or None)
+    return targets
+
+
+def repo_project_target(manifests):
+    """ (remote, branch) of a checkout managed by repo (detached HEAD), from the effective manifest """
+    rel = os.path.relpath(os.path.realpath(manifests), os.path.realpath(WORKING_DIR))
+    return repo_project_targets().get(rel, (None, None))
 
 
 def manifest_target(manifests, args):
@@ -895,6 +904,238 @@ def offer_manifest_push(args):
     print("Manifest pushed.")
 
 
+# Share of the bar (from, to) that each step of "git push" takes
+PUSH_PHASES = {
+    "Counting objects": (0, 5),
+    "Compressing objects": (5, 30),
+    "Writing objects": (30, 90),
+    "Resolving deltas": (90, 99),
+}
+PUSH_PROGRESS_RE = re.compile(
+    r"(?:remote: )?([A-Z][a-z]+ [a-z]+):\s+(?:(\d+)% \(\d+/\d+\)(?:, ([^,]+ \| [^,]+))?|(\d+))")
+SIZE_UNITS = {"bytes": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
+# Hands the login typed once to git through the environment: never in the URL,
+# in the command line or on disk
+PUSH_HELPER = ('!f() { test "$1" = get && printf "username=%s\\npassword=%s\\n" '
+               '"$MERGE_CLO_USER" "$MERGE_CLO_PASSWORD"; }; f')
+
+
+def clock(seconds):
+    """ Elapsed time as MM:SS or H:MM:SS """
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return "{}:{:02d}:{:02d}".format(hours, minutes, seconds) if hours else "{:02d}:{:02d}".format(minutes, seconds)
+
+
+def draw_push(percent, elapsed, text, final=False):
+    """ Redraws the progress line of the repo being pushed """
+    if not sys.stdout.isatty():
+        if final:
+            print("  {}  {}".format(clock(elapsed), text), flush=True)
+        return
+    full, empty = "█░" if "utf" in (sys.stdout.encoding or "").lower() else "#-"
+    size = 24
+    done = size * percent // 100
+    line = "  {}{} {:3d}%  {}  {}".format(full * done, empty * (size - done), percent, clock(elapsed), text)
+    columns = shutil.get_terminal_size().columns - 1
+    sys.stdout.write("\r\033[K" + line[:columns] + ("\n" if final else ""))
+    sys.stdout.flush()
+
+
+def report_forks(tag):
+    """ Paths of the forks marked as merged or failed in merge-repos.txt """
+    report = os.path.join(WORKING_DIR, "merge-repos.txt")
+    if not os.path.isfile(report):
+        raise RuntimeError("merge-repos.txt not found in the source root; run the merge first or use --repos")
+    with open(report, encoding="utf-8") as report_file:
+        lines = report_file.read().splitlines()
+    paths, inside, found = [], False, None
+    for line in lines:
+        header = re.match(r"=+ Selected repos \(([^,]+),", line)
+        if header:
+            found = header.group(1)
+        elif line.startswith("Org forks"):
+            inside = True
+        elif line.startswith("Not selected"):
+            inside = False
+        elif inside and re.search(r" (merged|failed) ", line):
+            paths.append(line.split()[0])
+    if tag and found and tag != found:
+        raise RuntimeError("merge-repos.txt is from {}, not {}".format(found, tag))
+    print("Forks from merge-repos.txt ({})".format(found or "unknown tag"))
+    return paths
+
+
+def push_repo(repo, remote, branch, login):
+    """ Pushes HEAD of one repo (normal push, never force) showing a progress bar.
+    Returns (state, detail) with state 'pushed', 'up to date', 'login' or 'failed' """
+    env = dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0")  # the output is parsed in English
+    command = ["git", "-C", repo]
+    if login:
+        env.update(MERGE_CLO_USER=login["user"], MERGE_CLO_PASSWORD=login["password"])
+        command += ["-c", "credential.helper=", "-c", "credential.{}.helper={}".format(login["url"], PUSH_HELPER)]
+    command += ["push", "--progress", "--porcelain", remote, "HEAD:refs/heads/" + branch]
+
+    started = time.monotonic()
+    percent, text, pending, messages, status = 0, "Starting", "", [], None
+    # git reports the upload in objects, so one big file would freeze the bar:
+    # measure what is going to be sent and follow the bytes instead
+    sizing = subprocess.Popen(["git", "-C", repo, "rev-list", "--objects", "--disk-usage", "HEAD", "--not",
+                               "refs/remotes/{}/{}".format(remote, branch)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    total = None  # None: still measuring, 0: unknown
+    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        while True:
+            draw_push(percent, time.monotonic() - started, text)
+            if total is None and sizing.poll() is not None:
+                total = int(sizing.stdout.read().strip() or 0)
+            # Wake up even without output, so the clock keeps running
+            if not select.select([process.stdout], [], [], 0.2)[0]:
+                continue
+            chunk = os.read(process.stdout.fileno(), 65536)
+            pending += chunk.decode("utf-8", "replace")
+            *lines, pending = re.split(r"[\r\n]", pending)
+            if not chunk:
+                lines.append(pending)
+            for line in lines:
+                line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).rstrip()
+                progress = PUSH_PROGRESS_RE.match(line)
+                if progress:
+                    phase, done, speed, count = progress.groups()
+                    if done and phase in PUSH_PHASES:
+                        start, end = PUSH_PHASES[phase]
+                        part = int(done)
+                        if phase == "Writing objects" and part < 100 and total != 0:
+                            sent = speed.split() if speed else ["0", "bytes"]
+                            sent = float(sent[0]) * SIZE_UNITS.get(sent[1], 1)
+                            part = min(99, int(100 * sent / total)) if total else 0
+                        percent = max(percent, start + (end - start) * part // 100)
+                    text = "  ".join(x for x in (phase, speed or count) if x)
+                elif re.match(r"[ +*=!-]\t", line):
+                    status = line.split("\t")
+                elif line:
+                    messages.append(line)
+            if not chunk:
+                break
+        code = process.wait()
+    except KeyboardInterrupt:
+        process.terminate()
+        process.wait()
+        draw_push(percent, time.monotonic() - started, "interrupted", final=True)
+        raise
+    finally:
+        sizing.kill()
+        sizing.communicate()
+
+    elapsed = time.monotonic() - started
+    if not code:
+        if status and status[0] == "=":
+            draw_push(100, elapsed, "already up to date", final=True)
+            return "up to date", ""
+        draw_push(100, elapsed, "pushed  " + (status[2] if status else ""), final=True)
+        return "pushed", ""
+
+    draw_push(percent, elapsed, "FAILED", final=True)
+    output = "\n".join(messages)
+    if "Authentication failed" in output:
+        return "login", "login refused by {}".format(login["url"] if login else remote)
+    if status and status[0] == "!" and re.search(r"fetch first|non-fast-forward", status[2]):
+        return "failed", "{} {} has commits this checkout doesn't; get them first: git -C {} pull --no-rebase {} {}".format(
+            remote, branch, short_dir(repo), remote, branch)
+    reasons = [x for x in messages if re.match(r"(remote|error|fatal):", x)
+               and not x.startswith("error: failed to push some refs")]
+    if status and status[0] == "!":
+        reasons.append(status[2])
+    return "failed", "\n    ".join(reasons[-6:] or messages[-3:] or ["git push exited with {}".format(code)])
+
+
+def push_forks(args):
+    """ Pushes the merged forks one at a time, asking for the login only once.
+    Returns True when nothing failed """
+    if args.repos_to_merge:
+        paths = [path.rstrip("/") for path in args.repos_to_merge]
+    else:
+        paths = report_forks(args.branch_to_merge)
+    if not paths:
+        print("No forks to push")
+        return True
+    targets = repo_project_targets()
+    if not targets:
+        raise RuntimeError("'repo manifest' failed; run this from a synced source")
+
+    plan, problems = [], []
+    for path in paths:
+        repo = os.path.join(WORKING_DIR, path)
+        remote, branch = targets.get(path, (None, None))
+        if not os.path.exists(os.path.join(repo, ".git")):
+            problems.append((path, "no checkout"))
+        elif not remote or not branch:
+            problems.append((path, "remote or branch not found in the manifest"))
+        elif git_out(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).strip():
+            problems.append((path, "merge not finished; resolve the conflicts and commit first"))
+        else:
+            url = git_out(repo, "remote", "get-url", "--push", remote, check=False).strip()
+            if not url:
+                problems.append((path, "git remote {} not found".format(remote)))
+                continue
+            parts = urllib.parse.urlsplit(url)
+            # Only http(s) needs a login here; ssh uses its own keys
+            site = "{}://{}".format(parts.scheme, parts.netloc.rpartition("@")[2]) \
+                if parts.scheme in ("http", "https") else None
+            plan.append((path, repo, remote, branch, site))
+
+    print("\n{} fork(s) to push:".format(len(plan)))
+    for path, _, remote, branch, _ in plan:
+        print("  {:45} -> {} {}".format(path, remote, branch))
+    for path, why in problems:
+        print("  {:45} NOT pushed: {}".format(path, why))
+    if args.dry_run:
+        print("Dry run: nothing pushed")
+        return not problems
+
+    # One login per site, asked before the first push; the forks are all on GitHub
+    logins = {}
+    for site in dict.fromkeys(item[4] for item in plan if item[4]):
+        if not sys.stdin.isatty():
+            raise RuntimeError("a terminal is needed to ask for the login of " + site)
+        print("\nLogin for {} (asked only once)".format(site))
+        user = input("Username: ").strip()
+        password = getpass.getpass("Password or token: ")
+        if not user or not password:
+            print("Nothing pushed.")
+            return False
+        logins[site] = dict(url=site, user=user, password=password)
+
+    started = time.monotonic()
+    counts, refused = {"pushed": 0, "up to date": 0}, set()
+    interrupted = False
+    for index, (path, repo, remote, branch, site) in enumerate(plan, 1):
+        if interrupted or site in refused:
+            problems.append((path, "interrupted" if interrupted else "skipped, login refused"))
+            continue
+        print("\n[{}/{}] {} -> {} {}".format(index, len(plan), path, remote, branch), flush=True)
+        try:
+            state, detail = push_repo(repo, remote, branch, logins.get(site))
+        except KeyboardInterrupt:
+            interrupted = True
+            problems.append((path, "interrupted"))
+            continue
+        if state in counts:
+            counts[state] += 1
+            continue
+        if state == "login":
+            refused.add(site)
+        problems.append((path, detail))
+
+    print("\nPushed: {}  Already up to date: {}  Not pushed: {}  Total time: {}".format(
+        counts["pushed"], counts["up to date"], len(problems), clock(time.monotonic() - started)))
+    for path, why in problems:
+        print("  {}: {}".format(path, why))
+    return not problems
+
+
 def print_results(tags):
     """ Prints all all repos that will need to be manually fixed """
     if REPOS_RESULTS["Failures"]:
@@ -924,6 +1165,7 @@ def main():
     parser.add_argument(
         "branch_to_merge",
         metavar="tag",
+        nargs="?",
         type=str,
         help="a tag to merge from git.codelinaro.org (LA.QSSI tags also update system.xml)",
     )
@@ -976,6 +1218,9 @@ def main():
     parser.add_argument("--bulletin-url", dest="bulletin_url", default=None,
                         help="bulletin URL template with {month} as YYYY-MM and {year} as YYYY")
     parser.add_argument("--verbose", action="store_true", help="also list the projects skipped because they are forks")
+    parser.add_argument("--push-forks", dest="push_forks", action="store_true",
+                        help="only push the forks merged according to merge-repos.txt (or the ones in --repos), "
+                             "one at a time and asking for the login once; nothing is merged")
     parser.add_argument("--no-push", dest="no_push", action="store_true",
                         help="do not ask to push the manifest at the end")
     parser.add_argument(
@@ -985,6 +1230,15 @@ def main():
         help="Dry run the merge script (for testing purposes)",
     )
     args = parser.parse_args()
+    if args.push_forks:
+        try:
+            sys.exit(0 if push_forks(args) else 1)
+        except (RuntimeError, OSError, Et.ParseError) as error:
+            sys.exit("Fork push failed: {}".format(error))
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nInterrupted, nothing pushed.")
+    if not args.branch_to_merge:
+        parser.error("the tag to merge is required")
     tag = args.branch_to_merge
     is_system = "LA.QSSI" in tag
     if args.no_manifest and (args.manifest_only or args.sync_projects):
@@ -1072,6 +1326,8 @@ def main():
             print("No AOSPA repos to merge")
         # What was picked from CLO and from our forks, before asking to push
         print_selection_report()
+        if "tag" in SELECTION_REPORT and repo_lst:
+            print("After testing, push the forks with: merge-clo.py --push-forks")
 
     # 3) Only now, with the merge finished, offer to publish the manifest
     if args.merge_manifest and not args.dry_run:
