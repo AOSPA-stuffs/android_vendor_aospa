@@ -6,6 +6,9 @@
 <manifest>
   <include name="../platforms/kona.xml" />
 
-  <remove-project name="AOSPA/android_hardware_qcom_audio" />
-  <project path="vendor/qcom/opensource/audio-hal/primary-hal" name="AOSPA/android_hardware_qcom_audio" remote="aospa" revision="vauxite-bengal" />
+  <remove-project name="android_hardware_qcom_audio" />
+  <project path="vendor/qcom/opensource/audio-hal/primary-hal" name="android_hardware_qcom_audio" remote="aospa" revision="vauxite-bengal" />
+  <remove-project name="android_hardware_qcom_thermal" />
+  <project path="vendor/qcom/opensource/thermal-hal" name="android_hardware_qcom_thermal" remote="aospa" revision="vauxite-legacy" />
+  <project path="external/robolectric-shadows" name="aospa-motosm6225/robolectric-shadows" remote="github" revision="vauxite" />
 </manifest>

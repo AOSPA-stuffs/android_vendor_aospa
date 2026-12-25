@@ -1,0 +1,15 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!--
+     SPDX-FileCopyrightText: 2024 Paranoid Android
+     SPDX-License-Identifier: Apache-2.0
+-->
+<manifest>
+  <include name="../platforms/bengal.xml" />
+
+  <project path="device/motorola/devon" name="aospa-motosm6225/device_motorola_devon" remote="github" revision="vauxite" />
+  <project path="device/motorola/sm6225-common" name="aospa-motosm6225/device_motorola_sm6225-common" remote="github" revision="vauxite" />
+  <project path="hardware/motorola" name="aospa-motosm6225/hardware_motorola" remote="github" revision="vauxite" />
+  <project path="kernel/motorola/sm6225" name="aospa-motosm6225/kernel_motorola_sm6225" remote="github" revision="vauxite" />
+  <project path="vendor/motorola/devon" name="aospa-motosm6225/proprietary_vendor_motorola_devon" remote="github" revision="vauxite" />
+  <project path="vendor/motorola/sm6225-common" name="aospa-motosm6225/proprietary_vendor_motorola_sm6225-common" remote="github" revision="vauxite" />
+</manifest>
