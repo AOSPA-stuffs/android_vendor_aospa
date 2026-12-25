@@ -1,13 +1,12 @@
 # merge-clo.py
 
-Atualiza a source AOSPA para uma tag QSSI da CodeLinaro (CLO):
+Atualiza a source AOSPA para as tags da CodeLinaro (CLO):
 
-1. atualiza os hashes do `system.xml` (só projetos clonados da CLO);
+1. atualiza os hashes do `system.xml` (tag QSSI) e do `vendor.xml`/`wlan.xml` (tag de vendor),
+   só dos projetos clonados da CLO;
 2. faz merge da tag nos forks da org (`aospa.xml` / `forks.xml`) que precisam;
 3. commita o manifest e, no fim, pergunta se deve fazer push;
 4. gera um resumo em `merge-repos.txt` na raiz da source.
-
-O `vendor.xml` nunca é alterado.
 
 ## Requisitos
 
@@ -36,6 +35,9 @@ python3 vendor/aospa/build/tools/merge-clo.py LA.QSSI.15.0.r1-17200-qssi.0
 
 # Usar a build mais nova da mesma linha (ex.: 17200 -> 17300)
 python3 vendor/aospa/build/tools/merge-clo.py LA.QSSI.15.0.r1-17200-qssi.0 --latest
+
+# Só vendor.xml e wlan.xml, na tag de vendor mais nova da linha
+python3 vendor/aospa/build/tools/merge-clo.py LA.VENDOR.15.4.0.r1 --manifest-only
 ```
 
 Depois: veja [Depois do merge](#depois-do-merge).
@@ -59,18 +61,52 @@ Depois: veja [Depois do merge](#depois-do-merge).
    - `build/release` → `SPL`;
    - forks que já contêm a tag ficam de fora.
 5. **system.xml:** troca `revision`/`upstream` dos projetos da CLO que mudaram.
-   Forks não são tocados. Valida com `repo manifest`; se falhar, desfaz tudo.
-6. **Commit do manifest** em `manifest/` e, se necessário, em `.repo/manifests`:
+   Forks não são tocados. Valida com `repo manifest`; se falhar, desfaz a atualização.
+   Em seguida faz o mesmo com `vendor.xml` e `wlan.xml` (veja
+   [vendor.xml e wlan.xml](#vendorxml-e-wlanxml)).
+6. **Commit do manifest** em `manifest/` e, se necessário, em `.repo/manifests`, um para o
+   system e outro para o vendor:
    ```
    system: Update to LA.QSSI.15.0.r1-17200-qssi.0
 
    Security patch level: 2025-09-05
    Bulletins: 2025-08, 2025-09
    ```
+   ```
+   vendor: Update to LA.VENDOR.15.4.0.r1-22500-pakala.QSSI16.0
+
+   WLAN: AU_TECHPACK_WLAN.LA.1.0.R1.00.00.00.000.103
+   ```
 7. **Merge** da tag nos forks escolhidos.
 8. **Resumo** na tela e em `merge-repos.txt`.
 9. **Push do manifest:** só se nenhum merge falhou, com confirmação:
    `Push manifest to origin vauxite? [y/N]`. Push normal, nunca force.
+
+## vendor.xml e wlan.xml
+
+Com uma tag QSSI, o script também procura a tag mais nova da linha de vendor
+`LA.VENDOR.15.4.0.r1` (constante `VENDOR_LINE` no início do script) e atualiza os hashes:
+
+- `vendor.xml`: do manifest da própria tag de vendor;
+- `wlan.xml`: da tag de WLAN que a de vendor indica (`AU_TECHPACK_WLAN...`). Só entra no
+  commit se algum hash mudou.
+
+Projetos com `<remove-project>` no `aospa.xml`, `forks.xml` ou `obsolete.xml` não são
+clonados da CLO e ficam com o hash como está. Os forks de vendor não recebem merge junto com
+a tag QSSI.
+
+O final da tag (`.0` ou `.QSSI16.0`) não importa na escolha: para a mesma build, os dois
+trazem os mesmos hashes. Vale o maior número de build.
+
+```bash
+TAG=LA.QSSI.15.0.r1-20200-qssi.0
+python3 vendor/aospa/build/tools/merge-clo.py $TAG --no-vendor      # só system.xml
+python3 vendor/aospa/build/tools/merge-clo.py $TAG --vendor-tag LA.VENDOR.15.4.0.r1-21400-pakala.0
+python3 vendor/aospa/build/tools/merge-clo.py LA.VENDOR.15.4.0.r1 --manifest-only --dry-run
+```
+
+Ao mudar de versão do Android, troque `VENDOR_LINE`; o script avisa se a tag de vendor foi
+lançada para outra linha QSSI.
 
 ## Pular várias tags de uma vez
 
@@ -95,6 +131,13 @@ Bulletins: 2025-08, 2025-09
 CLO (Linaro) — fixed by the system.xml hash update (3):
   packages/apps/Contacts                          1 CVE  hash updated
 
+vendor.xml — LA.VENDOR.15.4.0.r1-22500-pakala.QSSI16.0 (2):
+  vendor/nxp/opensource/keymaster                        hash updated
+  vendor/qcom/opensource/tools                           hash updated
+
+wlan.xml — AU_TECHPACK_WLAN.LA.1.0.R1.00.00.00.000.103 (1):
+  device/qcom/wlan                                       hash updated
+
 Org forks (aospa.xml / forks.xml) — merged with LA.QSSI.15.0.r1-17200-qssi.0 (11):
   frameworks/base        4 CVE + CLO update   merged  android_frameworks_base-new (stuffs, forks.xml)
   system/sepolicy        CLO update           merged  android_system_sepolicy (aospa-kona, forks.xml)
@@ -114,22 +157,25 @@ O arquivo é sobrescrito a cada execução e não é commitado. Com `--dry-run` 
 |---|---|
 | `--dry-run` | Mostra seleção e mudanças sem gravar nada |
 | `--latest` | Usa a build mais nova da linha da tag |
-| `--manifest-only` | Só atualiza/commita o `system.xml` e pergunta o push; sem merges |
-| `--no-manifest` | Não mexe no `system.xml`; só merges |
+| `--manifest-only` | Só atualiza/commita o manifest e pergunta o push; sem merges |
+| `--no-manifest` | Não mexe no manifest; só merges |
+| `--no-vendor` | Com tag QSSI: não mexe no `vendor.xml`/`wlan.xml` |
+| `--vendor-tag TAG` | Com tag QSSI: usa essa tag de vendor, ou a mais nova da linha indicada |
 | `--push-forks` | Só envia os forks do `merge-repos.txt` (ou os de `--repos`), um por vez, com um login só; não faz merge |
 | `--no-push` | Não pergunta sobre o push do manifest no final |
 | `--bulletin-only` | Só forks do boletim (ignora `CLO update`) |
 | `--all-forks` | Merge em todos os forks, sem filtro |
 | `--repos A B ...` | Merge só nesses caminhos, sem filtro |
-| `--sync-projects` | Também adiciona/remove projetos para o `system.xml` ficar igual ao da CLO |
+| `--sync-projects` | Também adiciona/remove projetos para os manifests ficarem iguais aos da CLO |
 | `--verbose` | Lista os forks que tiveram o hash preservado |
 | `-j N` | Verificações em paralelo (padrão 8) |
 | `--manifest-dir DIR` | Pasta do manifest na raiz (padrão `manifest`) |
 | `--manifest-branch B` | Branch do push (padrão: a que o manifest rastreia) |
-| `--manifest-url URL` | Outro repo de manifest da CLO |
+| `--manifest-url URL` | Outro repo de manifest da CLO para a tag informada |
 | `--bulletin-url URL` | Outro endereço de boletim (`{month}` = `YYYY-MM`, `{year}` = `YYYY`) |
 
-Tag de vendor (`LA.VENDOR...`): só faz merge nos forks, sem tocar em manifest.
+Tag de vendor (`LA.VENDOR...`): atualiza só `vendor.xml` e `wlan.xml` e, sem `--manifest-only`,
+faz merge dela nos forks do `aospa.xml`.
 
 ## Situações comuns
 
@@ -138,7 +184,10 @@ Tag de vendor (`LA.VENDOR...`): só faz merge nos forks, sem tocar em manifest.
 | `These repos failed to merge` | Resolver os conflitos e commitar em cada repo; depois `--manifest-only` para receber a pergunta do push |
 | `Manifest push skipped` | Algum merge falhou; idem acima |
 | `origin/vauxite has commits that manifest doesn't` | `git -C manifest pull --rebase` (ou `repo sync` para `.repo/manifests`) e rodar `--manifest-only` |
-| `has local changes that are not this update` | Commitar ou descartar a edição manual no `system.xml` |
+| `has local changes that are not this update` | Commitar ou descartar a edição manual no arquivo citado |
+| `linkfile/copyfile changed in CLO` | O hash foi atualizado, mas a CLO mudou os `<linkfile>` do projeto; copiar à mão do manifest da tag |
+| `was released for ..., not for ...` | A tag de vendor é de outra versão do QSSI; usar `--vendor-tag` ou `--no-vendor` |
+| `Vendor tag not found` | Linha errada em `VENDOR_LINE`/`--vendor-tag` ou CLO fora do ar; nada foi alterado |
 | `repo rejected the new manifest` | Normalmente `remove-project` apontando para projeto removido; ajustar `aospa.xml`/`forks.xml` |
 | `merge not finished` (no `--push-forks`) | Resolver os conflitos e commitar nesse repo, depois rodar `--push-forks` de novo |
 | `login refused` | Usuário ou token errado; nada mais é enviado com esse login. Rodar de novo |

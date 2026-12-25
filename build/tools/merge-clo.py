@@ -41,6 +41,8 @@ WORKING_DIR = "{0}/../../../..".format(os.path.dirname(os.path.realpath(__file__
 MANIFEST_NAME = "aospa.xml"
 # Manifests whose <remove-project> replaces CLO projects with org forks
 OVERRIDE_MANIFESTS = ("aospa.xml", "forks.xml")
+# Vendor release line that goes with this source (vendor.xml / wlan.xml)
+VENDOR_LINE = "LA.VENDOR.15.4.0.r1"
 REPOS_TO_MERGE = {}
 REPOS_RESULTS = {"Successes": [], "Failures": []}
 
@@ -137,6 +139,8 @@ def merge(repo_lst, branch):
 
 
 SYSTEM_MANIFEST_REPO = "la/system/manifest"
+VENDOR_MANIFEST_REPO = "la/vendor/manifest"
+WLAN_MANIFEST_REPO = "techpack/wlan/manifest"
 SHA_RE = re.compile(r"[0-9a-f]{40,64}")
 
 
@@ -149,7 +153,8 @@ def git_out(cwd, *args, check=True):
 
 
 def fetch_clo_manifest(tag, url=None):
-    """ Fetches the CLO release manifest for a tag and returns its projects by path """
+    """ Fetches the CLO release manifest for a tag. Returns its projects by path and the tags of
+    the other manifests it goes with (<refs>), e.g. {"techpack/wlan/manifest": "AU_TECHPACK_WLAN..."} """
     url = url or BASE_URL + SYSTEM_MANIFEST_REPO + ".git"
     with tempfile.TemporaryDirectory(prefix="clo-manifest-") as tmp:
         git_out(tmp, "init", "-q")
@@ -171,6 +176,7 @@ def fetch_clo_manifest(tag, url=None):
 
         projects = {}
         defaults = {}
+        refs = {}
 
         def walk(name, seen=()):
             if name in seen:
@@ -185,6 +191,8 @@ def fetch_clo_manifest(tag, url=None):
                 elif node.tag == "project":
                     path = node.get("path", node.get("name"))
                     projects[path] = node
+                elif node.tag == "refs":
+                    refs.update({image.get("project"): image.get("tag") for image in node.iter("image")})
 
         walk(chosen)
 
@@ -193,7 +201,7 @@ def fetch_clo_manifest(tag, url=None):
         revision = node.get("revision", defaults.get("revision", ""))
         upstream = node.get("upstream") or (revision if not SHA_RE.fullmatch(revision) else None)
         result[path] = dict(name=node.get("name"), revision=revision, upstream=upstream, node=node)
-    return result
+    return result, refs
 
 
 def tag_family(tag):
@@ -218,6 +226,38 @@ def newest_tag(tag, url=None):
         if match:
             builds.append((int(match.group(1)), name))
     return max(builds)[1] if builds else None
+
+
+def newest_vendor_tag(line, url=None):
+    """ Newest tag of a vendor line such as LA.VENDOR.15.4.0.r1 (or None). The suffix is not part
+    of the line: ".0" and ".QSSI16.0" tags of the same build carry the same hashes """
+    url = url or BASE_URL + VENDOR_MANIFEST_REPO + ".git"
+    out = git_out(WORKING_DIR, "ls-remote", "--tags", "--refs", url, "refs/tags/{}-*".format(line))
+    builds = []
+    for ref in out.splitlines():
+        name = ref.split("refs/tags/", 1)[-1]
+        match = re.match(re.escape(line) + r"-(\d+)-", name)
+        if match:
+            builds.append((int(match.group(1)), "QSSI" not in name, name))
+    return max(builds)[2] if builds else None
+
+
+def resolve_vendor_tag(tag, use_latest, url=None):
+    """ Turns a vendor line into its newest tag; a full tag is kept unless use_latest """
+    line, _, build = tag.partition("-")
+    latest = newest_vendor_tag(line, url)
+    if not latest:
+        raise RuntimeError("No {}-* tag found in the CLO vendor manifest".format(line))
+    if not build:
+        print("Newest vendor tag of {}: {}".format(line, latest))
+        return latest
+    number = re.match(r"\d+", build)
+    if number and int(latest.split("-")[1]) > int(number.group()):
+        if use_latest:
+            print("Using newest vendor tag: {} (asked {})".format(latest, tag))
+            return latest
+        print("Note: newer vendor tag available: {} (use --latest to take it)".format(latest))
+    return tag
 
 
 def set_attr(tag_text, attr, value):
@@ -259,10 +299,10 @@ def short_dir(directory):
     return os.path.relpath(directory, WORKING_DIR)
 
 
-def removed_projects(manifests):
-    """ Names and paths dropped by <remove-project> in aospa.xml / forks.xml of a checkout """
+def removed_projects(manifests, files=OVERRIDE_MANIFESTS):
+    """ Names and paths dropped by <remove-project> in the given manifests of a checkout """
     names, paths = set(), set()
-    for name in OVERRIDE_MANIFESTS:
+    for name in files:
         path = os.path.join(manifests, name)
         if not os.path.isfile(path):
             continue
@@ -504,6 +544,13 @@ def print_selection_report(dry_run=False):
     if not report["clo"]:
         out("  none")
 
+    for name, (vendor_tag, paths) in report.get("vendor", {}).items():
+        out("\n{} — {} ({}):".format(name, vendor_tag, len(paths)))
+        for path in paths:
+            out("  {:45}          {}".format(path, "hash will be updated" if dry_run else "hash updated"))
+        if not paths:
+            out("  no hash changed")
+
     if report.get("missing"):
         out("\nIn the bulletin but not in system.xml (nothing to update, check by hand) ({}):".format(len(report["missing"])))
         for repo, count in report["missing"]:
@@ -665,7 +712,9 @@ def plan_manifest(manifests, filename, clo, tag, args, verbose):
 
     text = original
     updated, mismatched, local_paths, remotes, overridden = [], [], set(), {}, []
-    removed_names, removed_paths = removed_projects(manifests)
+    # Most of vendor.xml/wlan.xml is dropped by obsolete.xml: those are not cloned either
+    removers = OVERRIDE_MANIFESTS if filename == "system.xml" else OVERRIDE_MANIFESTS + ("obsolete.xml",)
+    removed_names, removed_paths = removed_projects(manifests, removers)
     # Walk opening <project> tags right-to-left so earlier offsets stay valid
     for match in reversed(list(re.finditer(r"<project\b[^>]*>", original, re.S))):
         opening = match.group()
@@ -708,8 +757,10 @@ def plan_manifest(manifests, filename, clo, tag, args, verbose):
             idx = text.rindex("</manifest>")
             text = text[:idx] + insertion + text[idx:]
 
+    plan = dict(dir=manifests, filename=filename, target=target, current=current, original=original,
+                text=text, dirty=dirty, updated=sorted(updated))
     if not verbose:
-        return dict(dir=manifests, target=target, current=current, original=original, text=text, dirty=dirty)
+        return plan
     print("\n{}/{}: {} project(s) to update to {}".format(short_dir(manifests), filename, len(updated), tag))
     for path in sorted(updated):
         print("  update  " + path)
@@ -719,8 +770,16 @@ def plan_manifest(manifests, filename, clo, tag, args, verbose):
         print("  {}  {}".format("remove" if args.sync_projects else "gone from CLO (use --sync-projects)", path))
     for item in mismatched:
         print("  name mismatch, left untouched: " + item)
+    # Only the hashes are updated: tell when CLO also moved a file that the manifest links
+    links = {node.get("path", node.get("name")): node for node in Et.fromstring(original).iter("project")}
+    for path in sorted(updated):
+        if sorted(tuple(sorted(c.attrib.items())) for c in links[path]) != \
+                sorted(tuple(sorted(c.attrib.items())) for c in clo[path]["node"]):
+            print("  CHECK   {}: linkfile/copyfile changed in CLO, update it by hand".format(path))
     if overridden:
-        print("  skipped {} project(s) replaced by forks in {}".format(len(overridden), "/".join(OVERRIDE_MANIFESTS)))
+        print("  skipped {} project(s) {} {}".format(
+            len(overridden), "replaced by forks in" if filename == "system.xml" else "with <remove-project> in",
+            "/".join(removers)))
         if args.verbose:
             for path in sorted(overridden):
                 print("  fork    " + path)
@@ -738,41 +797,39 @@ def plan_manifest(manifests, filename, clo, tag, args, verbose):
                 print("  WARNING: {} still has <remove-project name=\"{}\">; drop it or add optional=\"true\"".format(
                     MANIFEST_NAME, node.get("name")))
 
+    return plan
 
-    return dict(dir=manifests, target=target, current=current, original=original, text=text, dirty=dirty)
 
-
-def merge_manifest(branch, args):
-    """ Updates system.xml to the project revisions of a CLO QSSI tag and
-    commits it in <source>/manifest and, when needed, in .repo/manifests """
-    tag = branch.split("/")[2]
-    filename = "system.xml"
-    kind = "system"
+def commit_manifest(kind, tag, files, body, args):
+    """ Writes one update, files = {xml name: (tag, CLO projects)}, and commits it in
+    <source>/manifest and, when needed, in .repo/manifests.
+    Returns {xml name: updated paths} """
     repo_dir = os.path.realpath(os.path.join(WORKING_DIR, ".repo", "manifests"))
-
-    clo = fetch_clo_manifest(tag, args.manifest_url)
-    plans = [plan_manifest(d, filename, clo, tag, args, verbose=(i == 0))
-             for i, d in enumerate(manifest_checkouts(args))]
+    plans = [plan_manifest(directory, filename, clo, clo_tag, args, verbose=(i == 0))
+             for i, directory in enumerate(manifest_checkouts(args))
+             for filename, (clo_tag, clo) in files.items()]
+    updated = {plan["filename"]: plan["updated"] for plan in plans[:len(files)]}
 
     for plan in plans:
         if plan["dirty"] and plan["current"] != plan["text"]:
             raise RuntimeError("{}/{} has local changes that are not this update; commit or discard them first".format(
-                short_dir(plan["dir"]), filename))
+                short_dir(plan["dir"]), plan["filename"]))
         Et.fromstring(plan["text"])
 
     pending = [plan for plan in plans if plan["text"] != plan["original"]]
     for plan in plans:
         if plan not in pending:
-            print("{}/{} is already at {}".format(short_dir(plan["dir"]), filename, tag))
-    if not pending:
-        return False
+            print("{}/{} is already at {}".format(short_dir(plan["dir"]), plan["filename"], files[plan["filename"]][0]))
     if args.dry_run:
         for plan in pending:
-            print("Dry run: {}/{} not written".format(short_dir(plan["dir"]), filename))
-        return False
+            print("Dry run: {}/{} not written".format(short_dir(plan["dir"]), plan["filename"]))
+        return updated
+    if not pending:
+        return updated
 
     # .repo/manifests first: repo validates the whole manifest before anything is committed
     pending.sort(key=lambda plan: os.path.realpath(plan["dir"]) != repo_dir)
+    in_repo = [plan for plan in pending if os.path.realpath(plan["dir"]) == repo_dir]
     written = []
     try:
         for plan in pending:
@@ -780,7 +837,7 @@ def merge_manifest(branch, args):
                 with open(plan["target"], "w", encoding="utf-8") as manifest_file:
                     manifest_file.write(plan["text"])
             written.append(plan)
-            if os.path.realpath(plan["dir"]) == repo_dir:
+            if in_repo and plan is in_repo[-1]:
                 check = subprocess.run(["repo", "manifest", "-o", os.devnull], cwd=WORKING_DIR,
                                        capture_output=True, text=True)
                 if check.returncode:
@@ -789,16 +846,50 @@ def merge_manifest(branch, args):
         for plan in written:
             with open(plan["target"], "w", encoding="utf-8") as manifest_file:
                 manifest_file.write(plan["original"])
-        print("Restored " + ", ".join("{}/{}".format(short_dir(p["dir"]), filename) for p in written))
+        print("Restored " + ", ".join("{}/{}".format(short_dir(p["dir"]), p["filename"]) for p in written))
         raise
 
     message = "{}: Update to {}".format(kind, tag)
-    for plan in pending:
-        git_out(plan["dir"], "add", "--", filename)
-        body = ["-m", args.commit_body] if getattr(args, "commit_body", None) else []
-        git_out(plan["dir"], "commit", "-q", "-m", message, *body, "--", filename)
-        print("Committed in {}: {}".format(short_dir(plan["dir"]), message))
-    return True
+    for directory in dict.fromkeys(plan["dir"] for plan in pending):
+        names = [plan["filename"] for plan in pending if plan["dir"] == directory]
+        git_out(directory, "add", "--", *names)
+        git_out(directory, "commit", "-q", "-m", message, *(["-m", body] if body else []), "--", *names)
+        print("Committed in {}: {}".format(short_dir(directory), message))
+    return updated
+
+
+def merge_manifest(system_tag, vendor_tag, args):
+    """ Updates system.xml to a CLO QSSI tag and vendor.xml/wlan.xml to a CLO vendor tag, one
+    commit each. Either tag can be None """
+    # Everything is fetched before the first commit: a network failure changes nothing
+    updates = []
+    if system_tag:
+        clo, _ = fetch_clo_manifest(system_tag, args.manifest_url)
+        updates.append(("system", system_tag, {"system.xml": (system_tag, clo)}, getattr(args, "commit_body", None)))
+    if vendor_tag:
+        # --manifest-url belongs to the tag given in the command line
+        url = None if system_tag else args.manifest_url
+        clo, refs = fetch_clo_manifest(vendor_tag, url or BASE_URL + VENDOR_MANIFEST_REPO + ".git")
+        paired = refs.get(SYSTEM_MANIFEST_REPO, "")
+        if system_tag and paired and system_tag.split("-")[0].upper() not in paired.upper():
+            print("WARNING: {} was released for {}, not for {}; pick another line with --vendor-tag "
+                  "or skip it with --no-vendor".format(vendor_tag, paired, system_tag))
+        files = {"vendor.xml": (vendor_tag, clo)}
+        # wlan.xml comes from a tech pack of its own; the vendor release says which tag
+        wlan_tag = refs.get(WLAN_MANIFEST_REPO)
+        if not os.path.isfile(os.path.join(WORKING_DIR, ".repo", "manifests", "wlan.xml")):
+            wlan_tag = None
+        elif not wlan_tag:
+            print("{} does not name a WLAN tag, wlan.xml is left as is".format(vendor_tag))
+        if wlan_tag:
+            clo, _ = fetch_clo_manifest(wlan_tag, BASE_URL + WLAN_MANIFEST_REPO + ".git")
+            files["wlan.xml"] = (wlan_tag, clo)
+        updates.append(("vendor", vendor_tag, files, "WLAN: " + wlan_tag if wlan_tag else None))
+
+    for kind, tag, files, body in updates:
+        updated = commit_manifest(kind, tag, files, body, args)
+        if kind == "vendor":
+            SELECTION_REPORT["vendor"] = {name: (files[name][0], paths) for name, paths in updated.items()}
 
 
 def repo_project_targets():
@@ -1158,7 +1249,7 @@ def print_results(tags):
 
 
 def main():
-    """Updates system.xml to the CLO QSSI tag, merges the AOSPA forks
+    """Updates the manifest to the CLO tags, merges the AOSPA forks
     and reports all repos that need to be fixed manually"""
 
     parser = argparse.ArgumentParser(description="Merge a CLO revision.")
@@ -1167,7 +1258,8 @@ def main():
         metavar="tag",
         nargs="?",
         type=str,
-        help="a tag to merge from git.codelinaro.org (LA.QSSI tags also update system.xml)",
+        help="a tag from git.codelinaro.org: LA.QSSI updates system.xml and also vendor.xml/wlan.xml "
+             "(see --vendor-tag); LA.VENDOR updates only vendor.xml/wlan.xml. The forks are merged with it",
     )
     parser.add_argument(
         "--repos",
@@ -1180,19 +1272,19 @@ def main():
         "--merge-manifest",
         dest="merge_manifest",
         action="store_true",
-        help="(default now) update system.xml to the CLO tag",
+        help="(default now) update the manifest to the CLO tag",
     )
     parser.add_argument(
         "--no-manifest",
         dest="no_manifest",
         action="store_true",
-        help="do not touch system.xml, only merge the AOSPA repos",
+        help="do not touch the manifest, only merge the AOSPA repos",
     )
     parser.add_argument(
         "--manifest-only",
         dest="manifest_only",
         action="store_true",
-        help="only update system.xml, do not merge any repo",
+        help="only update the manifest, do not merge any repo",
     )
     parser.add_argument(
         "--latest",
@@ -1203,11 +1295,16 @@ def main():
         "--sync-projects",
         dest="sync_projects",
         action="store_true",
-        help="also add/remove projects so system.xml matches the CLO tag exactly",
+        help="also add/remove projects so the updated manifests match the CLO tags exactly",
     )
+    parser.add_argument("--vendor-tag", dest="vendor_tag", metavar="TAG",
+                        help="vendor tag used for vendor.xml/wlan.xml along with an LA.QSSI tag, or a line "
+                             "to take its newest tag (default: {})".format(VENDOR_LINE))
+    parser.add_argument("--no-vendor", dest="no_vendor", action="store_true",
+                        help="with an LA.QSSI tag, do not touch vendor.xml/wlan.xml")
     parser.add_argument("--manifest-dir", dest="manifest_dir", default="manifest",
                         help="manifest checkout in the source root to commit/push (default: manifest)")
-    parser.add_argument("--manifest-url", dest="manifest_url", help="override the CLO system manifest repo URL")
+    parser.add_argument("--manifest-url", dest="manifest_url", help="override the CLO manifest repo URL of the given tag")
     parser.add_argument("--manifest-branch", dest="manifest_branch", help="override the manifest push branch")
     parser.add_argument("--all-forks", dest="all_forks", action="store_true",
                         help="merge every fork from aospa.xml/forks.xml, skipping the bulletin and CLO-change checks")
@@ -1241,14 +1338,25 @@ def main():
         parser.error("the tag to merge is required")
     tag = args.branch_to_merge
     is_system = "LA.QSSI" in tag
+    is_vendor = tag.startswith("LA.VENDOR.")
     if args.no_manifest and (args.manifest_only or args.sync_projects):
         parser.error("--no-manifest cannot be combined with --manifest-only/--sync-projects")
-    if not is_system and (args.manifest_only or args.sync_projects or args.latest):
-        parser.error("--manifest-only/--sync-projects/--latest need an LA.QSSI tag")
-    # Only system.xml is maintained from CLO; vendor.xml is never modified
-    args.merge_manifest = is_system and not args.no_manifest
-    if not is_system:
-        print("Vendor tag: vendor.xml is left untouched, only the AOSPA repos are merged.")
+    if not (is_system or is_vendor) and (args.manifest_only or args.sync_projects or args.latest):
+        parser.error("--manifest-only/--sync-projects/--latest need an LA.QSSI or LA.VENDOR tag")
+    if (args.vendor_tag or args.no_vendor) and not is_system:
+        parser.error("--vendor-tag/--no-vendor go with an LA.QSSI tag")
+    if args.vendor_tag and (args.no_vendor or not args.vendor_tag.startswith("LA.VENDOR.")):
+        parser.error("--vendor-tag needs an LA.VENDOR tag and cannot be combined with --no-vendor")
+    args.merge_manifest = (is_system or is_vendor) and not args.no_manifest
+    vendor_tag = None
+    try:
+        if is_vendor:
+            tag = vendor_tag = resolve_vendor_tag(tag, args.latest, args.manifest_url)
+        elif args.merge_manifest and not args.no_vendor:
+            vendor_tag = resolve_vendor_tag(args.vendor_tag or VENDOR_LINE, False)
+    except RuntimeError as error:
+        sys.exit("Vendor tag not found, nothing was changed: {}{}".format(
+            error, "\nUse --no-vendor to update only system.xml." if is_system else ""))
 
     if is_system:
         try:
@@ -1286,10 +1394,10 @@ def main():
                 print("Nothing was changed. Fix the access or use --all-forks to merge every fork.")
                 return
 
-    # 1) system.xml: update the hashes of every CLO project that changed
+    # 1) system.xml, vendor.xml and wlan.xml: update the hashes of every CLO project that changed
     if args.merge_manifest:
         try:
-            merge_manifest(branch, args)
+            merge_manifest(tag if is_system else None, vendor_tag, args)
         except (RuntimeError, OSError, Et.ParseError) as error:
             print("Manifest update failed: {}".format(error))
             return
@@ -1311,7 +1419,7 @@ def main():
             read_custom_manifest(default_repos)
             repo_lst = dict(REPOS_TO_MERGE)
         if args.dry_run:
-            if SELECTION_REPORT:
+            if "tag" in SELECTION_REPORT:
                 print_selection_report(dry_run=True)
             else:
                 print(sorted(repo_lst))
